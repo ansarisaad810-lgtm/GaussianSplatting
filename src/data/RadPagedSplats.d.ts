@@ -2,6 +2,7 @@ import { IndexedSplats } from "./IndexedSplats.js";
 import type { ReorderedSplatResult } from "./defines.js";
 import type { RaycastRangeCallback, SplatRaycastQuery } from "./raycast.js";
 import type { ShPalette } from "./shPalette.js";
+import type { SortData } from "./sortBlock.js";
 
 export type RadPagedSplatsOptions = {
   numSh: number;
@@ -26,6 +27,11 @@ export type RadSelectionSnapshot = {
   ranges: RadSelectionRange[];
 };
 type RadPreparedCut = {
+  /** Nonempty pages in ascending storage order. */
+  pages: [slot: number, selectedCount: number][];
+  /** Pool slots whose selected records differ from the preceding displayed cut. */
+  changedPages: number;
+  /** Selected storage indices, ascending. The view copies them, then its sort worker takes them. */
   indices: Uint32Array;
   centerOnlyBoundingBox: Float32Array;
   boundingBox: Float32Array;
@@ -33,6 +39,7 @@ type RadPreparedCut = {
 /** One input's records across the pool, plus its post-fade cut when pages fade out. */
 export type RadPreparedViewCut = RadPreparedCut & {
   input: number;
+  fading: boolean;
   final?: RadPreparedCut;
 };
 export type RadPreparedSelection = {
@@ -51,11 +58,17 @@ export declare class RadPagedSplats extends IndexedSplats {
   private fadeProgress;
   private fadeKinds;
   constructor(options: RadPagedSplatsOptions);
-  /** Copies data and zeros SH above numSh; callers retain the packed buffers. */
-  writePage(slot: number, data: ReorderedSplatResult, numSh?: number): void;
+  /** Copy a decoded page into its pool slot. */
+  writePage(slot: number, fileStart: number, data: ReorderedSplatResult): void;
   releasePage(slot: number): void;
-  /** Copy a resident page into a free slot in one pass. */
-  copyPage(source: RadPagedSplats, previous: number, slot: number): void;
+  /** Stage packed textures in a free slot while the original page is displayed. */
+  copyPageTextures(
+    source: RadPagedSplats,
+    previous: number,
+    slot: number,
+  ): void;
+  /** Transfer bounds and file-index maps when the new slot is published. */
+  movePageIndex(source: RadPagedSplats, previous: number, slot: number): void;
   /** Remove the displayed cut when its scheduler becomes hidden. */
   clearSelection(): void;
   /** Never transfer live texture storage to the preparation worker. */
@@ -76,15 +89,25 @@ export declare class RadPagedSplats extends IndexedSplats {
  */
 export declare class RadPageView extends IndexedSplats {
   private finalCut?;
-  constructor(storage: RadPagedSplats, palette?: ShPalette);
-  forEachRaycastRange(
+  /** @internal The cut's selected storage indices, which the sort worker takes. */
+  sortIndices?: SortData<Uint32Array>;
+  /** @internal */
+  rebuildSortIndices(): Uint32Array;
+  private readonly resolveView;
+  private readSplat;
+  constructor(
+    storage: RadPagedSplats,
+    palette: ShPalette | undefined,
+    resolveView: (index: number) => RadPageView | undefined,
+  );
+  protected forEachRaycastRange(
     query: SplatRaycastQuery,
     callback: RaycastRangeCallback,
   ): void;
   /** Keep record indices and bounds on the same cut. */
   private commitCut;
   /** Internal commit of worker-prepared data; the caller gives up the arrays. */
-  commitSelection(cut: RadPreparedViewCut): void;
+  commitSelection(cut: RadPreparedViewCut): boolean;
   /** The worker already removed outgoing records from the final cut. */
   finishFade(): boolean;
   getByteLength(): number;

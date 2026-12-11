@@ -3,7 +3,7 @@ import { createSplatNodeMaterial } from "./SplatMaterial.js";
 export class NodeSplatBackend {
   constructor(renderer, uniforms, options, orderingNode, vertexData) {
     this.renderer = renderer;
-    const create = (stochastic) =>
+    const createMaterial = (stochastic) =>
       createSplatNodeMaterial({
         uniforms,
         ...options,
@@ -11,8 +11,8 @@ export class NodeSplatBackend {
         vertexData,
         stochastic,
       });
-    this.sortedMaterial = create(false);
-    this.stochasticMaterial = create(true);
+    this.sortedMaterial = createMaterial(false);
+    this.stochasticMaterial = createMaterial(true);
   }
   selectMaterial(stochastic) {
     return stochastic ? this.stochasticMaterial : this.sortedMaterial;

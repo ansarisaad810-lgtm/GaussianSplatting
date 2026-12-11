@@ -2,7 +2,7 @@ import { RadPagedSplats } from "../../../data/RadPagedSplats.js";
 import { RAD_PAGE_SIZE, RAD_POOL_PAGE_COUNT } from "../../../data/defines.js";
 import { getSplatTextureBytes } from "../../../data/splatData.js";
 import { preparationRequestBytes } from "./prepareRadSelection.js";
-import { radPoolBytes } from "./radLod.js";
+import { radPageCosts, radPoolBytes } from "./radLod.js";
 /**
  * Plan freeing one pool after page reservation fails, including caches, by
  * consolidating pages into pools of the same SH degree. Drop only the oldest
@@ -126,7 +126,7 @@ export class RadPagePools {
     );
   }
   get pendingGpuBytes() {
-    return this.allocation?.storage?.textureByteLength ?? 0;
+    return this.allocation?.storage?.getTextureByteLength() ?? 0;
   }
   /** Every page holding a slot, written or awaiting its write. */
   *pages() {
@@ -215,7 +215,7 @@ export class RadPagePools {
         cpu + bytes.cpu <= scheduler.maxResidentCpuBytes &&
         gpu + bytes.gpu <= scheduler.maxResidentGpuBytes
       ) {
-        void this.allocate(numSh, indexedSh, costs);
+        void this.allocate(numSh, indexedSh);
         return false;
       }
       if (!oldest) return false;
@@ -229,10 +229,9 @@ export class RadPagePools {
     page.storage.slot = slot;
     return true;
   }
-  async allocate(numSh, indexedSh, costs) {
+  async allocate(numSh, indexedSh) {
     const { scheduler } = this;
     const allocation = {
-      residentBytes: radPoolBytes(costs),
       bytes: getSplatTextureBytes(
         RAD_POOL_PAGE_COUNT * RAD_PAGE_SIZE,
         numSh,
@@ -263,7 +262,7 @@ export class RadPagePools {
   write(pages) {
     let changed = false;
     for (const page of pages) {
-      const storage = page?.storage;
+      const storage = page.storage;
       if (storage?.phase !== "decoded" || storage.slot === undefined) continue;
       const palette = this.scheduler.loader.palette(page.input.id);
       if (palette && !palette.prepareUpload(this.scheduler.uploads)) {
@@ -273,7 +272,7 @@ export class RadPagePools {
       const { pool, slot } = storage;
       const bytes = pool.storage.getUploadBytes(slot, slot + 1);
       if (!this.scheduler.uploads.canAdd(bytes)) break;
-      pool.storage.writePage(slot, storage.data, pool.storage.numSh);
+      pool.storage.writePage(slot, page.base, storage.data);
       page.storage = { phase: "resident", pool, slot };
       page.expiresAt = undefined;
       changed = true;
@@ -359,7 +358,8 @@ export class RadPagePools {
   async prepareMerge(merge) {
     const { scheduler } = this;
     try {
-      // Only file indices cross workers; live pool storage stays attached.
+      // Reserve one chunk/end pair per touched page before the snapshot arrives.
+      merge.bytes = (scheduler.displayed?.pages.size ?? 0) * 8;
       for (const batch of this.views()) merge.bytes += batch.numSplats * 4;
       const sources = await scheduler.snapshotDisplayed();
       if (merge.cancelled) return;
@@ -395,20 +395,13 @@ export class RadPagePools {
     const allocation = this.allocation;
     const { storage, arrays } = allocation;
     if (!arrays) return false;
-    // Uploads drain only when the scene renders.
-    if (storage.pendingUploadBytes) return true;
+    // Publish the pool after the renderer has allocated its texture storage.
+    if (this.scheduler.uploads.has(storage)) return true;
     if (arrays.length) {
-      const bytes = getSplatTextureBytes(
-        RAD_PAGE_SIZE,
-        storage.numSh,
-        storage.indexedSh,
-      );
-      if (!this.scheduler.uploads.canAdd(bytes)) return true;
-      // Initialize all packed textures together, even before the pool has a view.
       for (const array of arrays) {
         const texture = storage.allocateTexture(array);
         allocation.bytes -= array.byteLength;
-        texture.addLayerUpdate(0);
+        texture.source.dataReady = false;
         texture.needsUpdate = true;
       }
       arrays.length = 0;
@@ -417,7 +410,9 @@ export class RadPagePools {
     }
     this.pools.add({
       storage,
-      residentBytes: allocation.residentBytes,
+      residentBytes: radPoolBytes(
+        radPageCosts(storage.numSh, storage.indexedSh),
+      ),
       slots: new Array(RAD_POOL_PAGE_COUNT).fill(undefined),
       views: new Map(),
     });
@@ -434,7 +429,11 @@ export class RadPagePools {
         const { page, pool, slot } = move;
         const bytes = pool.storage.getUploadBytes(slot, slot + 1);
         if (!this.scheduler.uploads.canAdd(bytes)) return true;
-        pool.storage.copyPage(merge.from.storage, page.storage.slot, slot);
+        pool.storage.copyPageTextures(
+          merge.from.storage,
+          page.storage.slot,
+          slot,
+        );
         move.copied = true;
       }
     } catch (error) {
@@ -447,6 +446,7 @@ export class RadPagePools {
     if (!merge.result || uploading) return uploading;
     // Publish locations and views together; preserve chunk caches and page expiry.
     for (const { page, pool, slot } of merge.moves.values()) {
+      pool.storage.movePageIndex(merge.from.storage, page.storage.slot, slot);
       merge.from.slots[page.storage.slot] = undefined;
       pool.slots[slot] = page;
       page.storage = { phase: "resident", pool, slot };
@@ -467,8 +467,6 @@ export class RadPagePools {
     const merge = this.merge;
     if (merge) {
       merge.cancelled = true;
-      for (const { pool, slot } of merge.moves.values())
-        pool.storage.releasePage(slot);
       if (merge.result) this.merge = undefined;
     }
   }

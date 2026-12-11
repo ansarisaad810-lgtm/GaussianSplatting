@@ -7,6 +7,52 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added shader modifiers that move, resize, rotate, or recolor Splats while they are drawn. Create a `SplatModifier` with GLSL, WGSL, or TSL code. Set the ordered list with `setShaderModifiers(modifiers)` on a mesh or streaming input. Pass `[]` to clear the list. Read a mesh’s current list with `mesh.shaderModifiers`. Animate uniforms with `setParameter()` on the mesh or streaming input, so models that share a modifier can animate it independently. `worldPosition` uniforms stay precise in GIS/ECEF scenes. See [Splat shader modifiers](docs/SplatModifiers.md).
+- The renderer keeps the shaders of each modifier list it has built, so switching back to a list does not build it again. Precompile a list before its first draw with `await splatRenderer.prepareShaderModifiers(modifiers)`, free it with `releaseShaderModifiers()`, and list the cached lists with `getCachedShaderModifiers()`. See [Preparing and caching](docs/SplatModifiers.md#preparing-and-caching).
+- Each input of `RadStreamScheduler`, `SogStreamScheduler`, and `Lcc2StreamScheduler` accepts `shaderModifiers` and `edits`. They apply to every mesh loaded for that input, also as its detail changes, and can be replaced with `source.setShaderModifiers()` and `source.setEdits()` without reloading. See [Streaming inputs](docs/SplatEdit.md#streaming-inputs).
+- Added `ProceduralSplats` to build a model from your own arrays of centers, scales, colors, rotations, and opacities, or to generate them in a worker. See [ProceduralSplats](docs/ProceduralSplats.md).
+- `forEachSplat(callback, { step })` can visit every `step`-th Splat to sample a large model.
+- `getSource(id)` on `RadStreamScheduler`, `SogStreamScheduler`, and `Lcc2StreamScheduler` returns a `StreamSource` for one input. Use it to move the input, change its effects and detail settings, and read its Splats with `forEachSplat()`, `getNumSplats()`, and `getBoundingBox()`. See [StreamSource](docs/StreamSource.md).
+- Each streaming input can override the scheduler's `lodBehindPenalty`, with the `lodBehindPenalty` option of `addSource()` or `source.setLodBehindPenalty()`. Pass `undefined` to follow the scheduler again.
+- Added a Reveal example to the examples gallery, with Bloom and Stardust reveal animations.
+
+### Changed
+
+- **Breaking:** `forEachSplat()` passes one object to the callback on meshes and streaming sources. Use `({ index, center }) => …` to read named fields. Set unwanted attributes to `false` in the options to skip them.
+
+- **Breaking:** `addSource(options)` on the streaming schedulers returns the source ID at once instead of a promise. Replace `await streaming.addSource(options)` with `streaming.addSource(options)`, and await `streaming.getSource(id).initialized` where you need the input's metadata.
+- **Breaking:** `setSourceSettings()`, `getSourceSettings()`, and `getBoundingBox()` have been removed from the streaming schedulers. Use the input's `StreamSource` from `streaming.getSource(id)` instead: `setTransform()`, `setShaderModifiers()`, `setEdits()`, and for SOG and LCC2 `setEnvironment()`, `setLodBaseDistance()`, and `setLodMultiplier()`, each with a matching getter. For the box around the whole scene, combine the boxes of every source; see [Bounds](docs/StreamSource.md#bounds).
+- **Breaking:** The `lodDistanceShrink` option and property of `SogStreamScheduler` and `Lcc2StreamScheduler` have been removed. Detail now always follows the distance to each region, as with the default `0`; remove the option if you set it.
+- **Breaking:** `SplatMesh.initialized` rejects with `AbortError` when the mesh is disposed, also while it is loading. It resolved before.
+- **Breaking:** The `stochasticSort` option has been removed. Stochastic rendering always draws Splats from front to back; remove the option if you set it.
+- **Breaking:** A loaded model works with one kind of renderer: native WebGPU, or WebGL2, which includes `WebGLRenderer` and the WebGL2 fallback of `WebGPURenderer`. To show it with the other kind, load it again.
+- **Breaking:** Removed the `SplatMesh.sdfEdits` property and the `SplatEdits` and `SplatEditGroup` exports. Add edits with `SplatEdit` and `SplatEditBlind` as before.
+- **Breaking:** Splat indices now follow the order in the file. `getSplat(index)`, the `forEachSplat()` and `forEachCenter()` callbacks, and raycast `hit.index` all use that index; they used the order after loading before. A RAD model with levels of detail keeps the indices of the whole file, so its indices can have gaps.
+- **Breaking:** In streamed scenes, a hit keeps the same index when the detail changes. `getSplat(index)` returns `undefined` once that Splat is no longer shown, where it could return a different Splat before.
+- **Breaking:** `getSplat(index)` returns `undefined` for an index it cannot read, where it threw before. Its TypeScript return type now includes `undefined`.
+- **Breaking:** `copySplatRecords()` and `copySortCenters()` are no longer public in the TypeScript types of `Splats`.
+- Models keep 4 more bytes per Splat in memory to support file indices. RAD files with levels of detail and streamed scenes keep 8 more for each Splat they hold.
+- On native WebGPU, models that are not streamed use 12 bytes less memory per Splat once they are drawn.
+- On WebGL2, streamed scenes spend less time on the main thread when their detail changes. They keep 12 more bytes for each Splat they hold, and RAD scenes 4 more for each Splat they show.
+- On WebGL2, changes to a mesh, such as moving it, show on the next frame while a sort runs in the background. A moving mesh can briefly blend in the previous order; streaming fades and changes to or from zero mesh opacity still wait for the sort.
+- On WebGL2, streamed RAD scenes do less work while detail fades in or out: only the data that is fading is updated.
+- In WebXR, RAD, SOG, and LCC2 streaming select detail once per region from the midpoint and average viewing direction of the eyes.
+- In WebXR, call `streaming.update()` after Three.js has updated the eye cameras: in `scene.onBeforeRender`, or after your own `renderer.xr.updateCamera(camera)`. Called earlier, the first frame of a session can select detail from the world origin, where it kept the current detail before. See [WebXR](docs/RadStreamScheduler.md#webxr).
+- Reduced GPU uploads when resizing WebGPU projection and sorting buffers, initializing WebGL draw order textures, and allocating storage for streamed RAD pages.
+- Example controls open by default and remember whether you closed them.
+- In the viewer and examples, switching between WebGPU and WebGL reloads the open model, and the page address keeps the chosen renderer. The examples also remember it when you open another example.
+- Error and fallback messages in the viewer and examples appear as notices you can dismiss. The Reveal example is listed before Blind Data.
+
+### Fixed
+
+- WebXR sorting uses the same ready eyes as streaming LOD when one eye's viewport is empty.
+- In WebXR, `update()` and `shrinkResources()` called with one eye of `renderer.xr.getCamera()` keep the camera rig's transform on that eye. With a moved rig, Splats were generated and sorted from the wrong position before.
+- `forEachCenter()` reports the real center of a Splat whose scales are all 0, where it reported `NaN` before.
+- Cancelling a load that is still waiting behind another large load releases its data at once.
+- In the examples, a renderer switch that fails no longer leaves a frozen canvas, and the Blind Data loading bar no longer starts over partway through.
+
 ## [1.11.1] - 2026-11-28
 
 ### Added

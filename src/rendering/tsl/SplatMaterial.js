@@ -3,7 +3,8 @@ import { NodeMaterial } from "three/webgpu";
 import { SPLATS_PER_INSTANCE } from "../SplatGeometry.js";
 import { registerStochasticSplatMaterial } from "../StochasticSplatMaterial.js";
 import { ORDERING_TEXTURE_WIDTH } from "../uniforms.js";
-import { createProjectionProgram } from "./ProjectionProgram.js";
+import { createProjectionProgram, wideEdgeFade } from "./ProjectionProgram.js";
+import { readAccumulator } from "./readAccumulator.js";
 import {
   N,
   load2D,
@@ -255,9 +256,6 @@ export function createSplatNodeMaterial({
         );
       }
     };
-    if (!accumulator || !orderingNode) {
-      throw new Error("Accumulator splat drawing requires an ordering texture");
-    }
     const view = splatViewUniforms(uniforms, camera);
     const project = createProjectionProgram(uniforms, view);
     const index = N.uint(N.instanceIndex)
@@ -266,34 +264,48 @@ export function createSplatNodeMaterial({
       .toVar();
     const splatIndex = N.uint(0xffffffff).toVar();
     // Every view, including both WebXR eyes, draws the one shared order.
-    const loadOrdered = () => {
+    N.If(index.lessThan(uniformBinding(uniforms, "splatCount", "uint")), () => {
       const texel = index.shiftRight(2);
       const coord = N.ivec2(
         texel.mod(ORDERING_TEXTURE_WIDTH),
         texel.div(N.uint(ORDERING_TEXTURE_WIDTH)),
       );
       splatIndex.assign(load2D(orderingNode, coord).element(index.bitAnd(3)));
-    };
-    N.If(index.lessThan(uniformBinding(uniforms, "splatCount", "uint")), () => {
-      if (!stochastic) {
-        loadOrdered();
-        return;
-      }
-      // Unsorted stochastic draws use source indices directly.
-      splatIndex.assign(index);
-      N.If(uniformBinding(uniforms, "stochasticOrdering", "bool"), loadOrdered);
     });
     N.If(splatIndex.notEqual(N.uint(0xffffffff)), () => {
       const texCoord = splatTexCoord(splatIndex);
-      const first = loadArray(accumulator.splats, texCoord);
-      const projected = project({
-        first,
-        second: loadArray(accumulator.splats2, texCoord),
-      });
+      const source = readAccumulator(accumulator, texCoord);
+      const projected = project(source);
       N.If(projected.valid, () => {
         const ndcOffset = projected.axis1
           .mul(N.positionGeometry.x)
-          .add(projected.axis2.mul(N.positionGeometry.y));
+          .add(projected.axis2.mul(N.positionGeometry.y))
+          .toVar();
+        const radius = projected.supportRadius.toVar();
+        const radiusSquared = radius.mul(radius).toVar();
+        N.If(projected.kernelPower.notEqual(0), () => {
+          // Leave room below the original radius for the half-float fade.
+          const high = N.floatBitsToUint(radiusSquared.mul(0.996))
+            .bitAnd(N.uint(0xffff0000))
+            .toVar();
+          const fade = wideEdgeFade(
+            projected.rgba.a,
+            projected.kernelPower,
+            N.uintBitsToFloat(high),
+            fragmentParams.z,
+          );
+          radiusSquared.assign(
+            N.uintBitsToFloat(high.bitOr(N.packHalf2x16(N.vec2(fade, 0)))),
+          );
+          radius.assign(radiusSquared.sqrt());
+          ndcOffset.mulAssign(
+            N.select(
+              projected.supportRadius.greaterThan(0),
+              radius.div(projected.supportRadius),
+              0,
+            ),
+          );
+        });
         const ndcCenter = projected.clipCenter.xyz.div(projected.clipCenter.w);
         assignVertexData({
           clipPosition: N.vec4(
@@ -301,12 +313,12 @@ export function createSplatNodeMaterial({
             projected.clipCenter.zw,
           ),
           rgba: projected.rgba,
-          splatUv: N.positionGeometry.xy.mul(projected.supportRadius),
+          splatUv: N.positionGeometry.xy.mul(radius),
           // Fetch stable coverage seeds only after all projection cutoffs.
           stochasticSeed: accumulator.seeds
             ? loadArray(accumulator.seeds, texCoord).r
             : undefined,
-          supportRadiusSquared: projected.supportRadiusSquared,
+          supportRadiusSquared: radiusSquared,
           kernelPower: projected.kernelPower,
           viewportOrigin: view.viewportOrigin,
         });

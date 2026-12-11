@@ -1,20 +1,22 @@
 import type * as THREE from "three";
+import type { SplatModifierProgram } from "../SplatModifierPrograms.js";
 import type { GaussianSplatCompatibleRenderer } from "../rendererUtils.js";
 import type { Uniforms } from "../uniforms.js";
-/** Sorted rendering needs no seed layer; stochastic draws read one per Splat. */
+/** Stochastic rendering stores per-Splat seeds in a third, R32UI attachment. */
 export declare function createWebGLAccumulatorTarget(
   width: number,
   height: number,
   depth: number,
-  stochasticSeeds: boolean,
+  needsSeeds: boolean,
 ): THREE.WebGLArrayRenderTarget;
-/** Whether an accumulator target stores stochastic sampling seeds. */
-export declare function hasStochasticSeeds(
-  target: THREE.WebGLArrayRenderTarget,
-): boolean;
-export declare function getWebGLGenerateUniforms(): Uniforms;
+/** The generate material for one output format, from a modifier program if given. */
+export declare function getWebGLGenerateMaterial(
+  needsSeeds: boolean,
+  program?: SplatModifierProgram | null,
+): THREE.RawShaderMaterial;
 export declare function generateWebGLAccumulator(
   options: AccumulatorRenderOptions<THREE.WebGLRenderer>,
+  material: THREE.RawShaderMaterial,
 ): void;
 export type AccumulatorRenderOptions<
   Renderer extends

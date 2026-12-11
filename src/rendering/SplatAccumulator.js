@@ -1,26 +1,32 @@
 import * as THREE from "three";
 import { SPLAT_TEX_WIDTH } from "../data/defines.js";
 import { PENDING_UPLOADS } from "../data/pendingUploads.js";
-import { emptySplatTexture, getTextureSize } from "../data/textureLayout.js";
-import { SplatEdit, SplatEdits } from "../scene/SplatEdit.js";
+import {
+  emptySeedTexture,
+  emptySplatTexture,
+  emptySplatTexture2,
+  getTextureSize,
+} from "../data/textureLayout.js";
+import { SplatEdit, SplatEditTexture } from "../scene/SplatEdit.js";
 import { SplatEditBlind } from "../scene/SplatEditBlind.js";
 import { SplatMesh } from "../scene/SplatMesh.js";
+import { getViews } from "../utils/cameraViews.js";
 import { threeRevision } from "../utils/three.js";
 import { decomposeSplatTransform } from "../utils/transforms.js";
+import { isWebGPURenderer, usesNativeWebGPU } from "./rendererUtils.js";
 import {
-  getViews,
-  isWebGPURenderer,
-  usesNativeWebGPU,
-} from "./rendererUtils.js";
-import { WebGLFallbackAccumulatorGenerator } from "./webgl-fallback/AccumulatorGenerator.js";
+  WebGLFallbackAccumulatorGenerator,
+  getFallbackModifierGenerator,
+} from "./webgl-fallback/AccumulatorGenerator.js";
 import {
   createWebGLAccumulatorTarget,
   generateWebGLAccumulator,
-  getWebGLGenerateUniforms,
-  hasStochasticSeeds,
+  getWebGLGenerateMaterial,
 } from "./webgl/AccumulatorGenerator.js";
 export class SplatAccumulator {
-  constructor() {
+  constructor(modifierPrograms) {
+    // The renderer's shader modifier programs.
+    this.modifierPrograms = modifierPrograms;
     this.time = 0;
     this.deltaTime = 0;
     this.viewOrigin = new THREE.Vector3();
@@ -83,36 +89,10 @@ export class SplatAccumulator {
       : SplatAccumulator.emptyTextures;
   }
   getStochasticSeeds() {
-    return this.target?.textures[2] ?? SplatAccumulator.emptyTexture;
+    return this.target?.textures[2] ?? emptySeedTexture;
   }
-  /** Whether this accumulator was generated for stochastic rendering. */
   get hasStochasticSeeds() {
-    return this.target !== null && hasStochasticSeeds(this.target);
-  }
-  /**
-   * Regenerate moved meshes in place, without changing the source ranges used
-   * by an in-flight sort. WebGL backends only.
-   */
-  refreshTransforms(renderer) {
-    let changed = false;
-    for (const entry of this.mapping) {
-      const { node, source, base, count } = entry;
-      if (entry.matrixWorld.equals(node.matrixWorld)) continue;
-      // A new source/LOD mapping needs matching indices before it can be shown.
-      if (
-        !source ||
-        source !== node.splats ||
-        source.needsUpdate ||
-        source.getNumSplats() !== count ||
-        entry.centerVersion !== node.centerVersion ||
-        entry.mappingVersion !== node.mappingVersion
-      )
-        continue;
-      this.generate({ mesh: node, base, count, renderer });
-      entry.matrixWorld.copy(node.matrixWorld);
-      changed = true;
-    }
-    if (changed) this.version++;
+    return !!this.target?.textures[2];
   }
   ensureGenerate({
     maxSplats,
@@ -139,7 +119,7 @@ export class SplatAccumulator {
       this.target &&
       reusable &&
       fallback === (this.fallbackGenerator !== null) &&
-      stochasticSeeds === hasStochasticSeeds(this.target)
+      stochasticSeeds === !!this.target.textures[2]
     ) {
       return false;
     }
@@ -165,10 +145,12 @@ export class SplatAccumulator {
       throw new Error("SplatMesh has no source");
     }
     source.setTextureUniforms(uniforms);
+    uniforms.modifierParameters.value =
+      mesh.shaderModifierStack?.parameters.values;
+    uniforms.renderOrigin.value.copy(this.viewOrigin);
     // A mesh keeps its seed when other meshes enter/leave the packed mapping.
     // Combine it on the GPU with the physical source index, before LOD compaction.
-    uniforms.stochasticSeedBase.value =
-      Math.imul(mesh.id + 1, 0x9e3779b9) >>> 0;
+    uniforms.stochasticSeedBase.value = mesh.stochasticSeedBase;
     uniforms.numSh.value = Math.min(mesh.maxSh, source.getNumSh());
     uniforms.objectReflected.value = decomposeSplatTransform(
       matrixWorld,
@@ -180,7 +162,7 @@ export class SplatAccumulator {
     // THREE.Vector3 and Matrix4 use JS numbers, so this subtraction happens
     // before the value is narrowed to a float32 WebGL uniform.
     uniforms.objectOffset.value.sub(this.viewOrigin);
-    // Match PlayCanvas' work-buffer transform: centers use the complete affine
+    // Apply the mesh transform: centers use the complete affine
     // basis, while splat shape uses the decomposed rotation and positive
     // per-axis scale. This is intentionally an approximation for non-uniform
     // transforms while preserving ordinary scale/quaternion storage and zero
@@ -197,18 +179,17 @@ export class SplatAccumulator {
       mesh.recolor.b,
       THREE.MathUtils.clamp(mesh.opacity, 0, 1),
     );
-    const edits = mesh.sdfEdits;
+    const editTexture = mesh.editTexture;
     const blind =
-      (edits?.hasBlind && source.getBlindTexture()) || emptySplatTexture;
+      (editTexture?.hasBlind && source.getBlindTexture()) || emptySplatTexture;
     uniforms.blindTexture.value = blind;
     uniforms.blindStride.value = source.maxSplats;
     const blindBits = 11 + Math.ceil(Math.log2(blind.image.height));
     uniforms.blindLayerBits.value = blindBits;
     uniforms.blindLayerMask.value = 2 ** blindBits - 1;
-    uniforms.numSdfs.value = edits?.numSdfs ?? 0;
-    uniforms.numEdits.value = edits?.numEdits ?? 0;
-    uniforms.sdfTexture.value = edits?.sdfTexture ?? SplatEdits.emptyTexture;
-    uniforms.editTexture.value = edits?.editTexture ?? SplatEdits.emptyTexture;
+    uniforms.numEdits.value = editTexture?.numEdits ?? 0;
+    uniforms.editTexture.value =
+      editTexture?.texture ?? SplatEditTexture.emptyTexture;
   }
   generate({ mesh, base, count, renderer }) {
     if (usesNativeWebGPU(renderer)) {
@@ -220,20 +201,100 @@ export class SplatAccumulator {
       throw new Error("Splat generation range exceeds accumulator capacity");
     }
     if (!this.target) throw new Error("Accumulator target is not initialized");
+    const needsSeeds = !!this.target.textures[2];
+    const stack = mesh.shaderModifierStack;
     if (isWebGPURenderer(renderer)) {
       if (!this.fallbackGenerator)
         throw new Error("WebGL fallback accumulator is not initialized");
-      this.prepareUniforms(mesh, this.fallbackGenerator.uniforms);
-      this.fallbackGenerator.generate({
-        renderer,
-        target: this.target,
-        base,
-        count,
-      });
+      const generator = stack
+        ? this.modifierPrograms.acquire(stack, (program) =>
+            getFallbackModifierGenerator(needsSeeds, program),
+          )
+        : this.fallbackGenerator;
+      this.prepareUniforms(mesh, generator.uniforms);
+      generator.generate({ renderer, target: this.target, base, count });
       return;
     }
-    this.prepareUniforms(mesh, getWebGLGenerateUniforms());
-    generateWebGLAccumulator({ renderer, target: this.target, base, count });
+    const material = stack
+      ? this.modifierPrograms.acquire(stack, (program) =>
+          getWebGLGenerateMaterial(needsSeeds, program),
+        )
+      : getWebGLGenerateMaterial(needsSeeds);
+    this.prepareUniforms(mesh, material.uniforms);
+    generateWebGLAccumulator(
+      { renderer, target: this.target, base, count },
+      material,
+    );
+  }
+  refreshMeshChanges(renderer) {
+    let changed = false;
+    for (const entry of this.mapping) {
+      const { node, base, count } = entry;
+      if (
+        entry.version === node.version ||
+        !(node.opacity > 0) ||
+        entry.mappingVersion !== node.mappingVersion ||
+        !canReuseMeshOrder(entry, node)
+      )
+        continue;
+      this.generate({ mesh: node, base, count, renderer });
+      // Keep the pose and sortVersion paired with the in-flight worker request.
+      entry.version = node.version;
+      changed = true;
+    }
+    if (changed) this.version++;
+    return changed;
+  }
+  updateMeshes({
+    renderer,
+    scene,
+    timer,
+    layerCamera,
+    frameCallbacks,
+    shrinkResources,
+    excludedObjects,
+  }) {
+    this.time = timer.getElapsed();
+    this.deltaTime = timer.getDelta();
+    // Meshes on any eye's layers draw in both eyes; each eye's projection
+    // still culls to its own view.
+    let layerMask = 0;
+    for (const view of getViews(layerCamera)) layerMask |= view.layers.mask;
+    // One walk finds models and edits; capture exclusions apply only to models.
+    const nodes = this.sceneNodes;
+    const native = usesNativeWebGPU(renderer);
+    nodes.keepSortCenters = !native;
+    nodes.layerMask = layerMask;
+    nodes.excludedObjects = excludedObjects;
+    nodes.meshCount = nodes.shownCount = nodes.editCount = 0;
+    nodes.uploads.length = 0;
+    collectSceneNodes(scene, true, false, false, nodes);
+    // Streaming storage uploads as written, before its batch joins the scene.
+    for (const queue of nodes.uploads) {
+      for (const source of queue) source.uploadPending(renderer);
+      queue.clear();
+    }
+    nodes.uploads.length = 0;
+    const { meshes, shownMeshes, edits } = nodes;
+    const meshCount = nodes.meshCount;
+    meshes.length = meshCount;
+    shownMeshes.length = nodes.shownCount;
+    edits.length = nodes.editCount;
+    const frameContext = this.frameContext;
+    frameContext.time = this.time;
+    frameContext.deltaTime = this.deltaTime;
+    frameContext.shrinkResources = shrinkResources;
+    let sceneMayChange = false;
+    for (let index = 0; index < meshCount; index++) {
+      const mesh = meshes[index];
+      if (
+        (frameCallbacks && mesh.onFrame != null) ||
+        mesh.frameUpdate !== SplatMesh.prototype.frameUpdate
+      )
+        sceneMayChange = true;
+      mesh.frameUpdate(frameContext, frameCallbacks);
+    }
+    return sceneMayChange;
   }
   prepareGenerate({
     renderer,
@@ -260,51 +321,23 @@ export class SplatAccumulator {
       .setFromMatrixColumn(camera.matrixWorld, 2)
       .normalize()
       .negate();
-    this.time = timer.getElapsed();
-    this.deltaTime = timer.getDelta();
-    // Meshes on any eye's layers draw in both eyes; each eye's projection
-    // still culls to its own view.
-    let layerMask = 0;
-    for (const view of getViews(layerCamera)) layerMask |= view.layers.mask;
-    // One walk finds models and edits; capture exclusions apply only to models.
+    const sceneMayChange = this.updateMeshes({
+      renderer,
+      scene,
+      timer,
+      layerCamera,
+      frameCallbacks,
+      shrinkResources,
+      excludedObjects,
+    });
     const nodes = this.sceneNodes;
-    nodes.layerMask = layerMask;
-    nodes.excludedObjects = excludedObjects;
-    nodes.meshCount = nodes.shownCount = nodes.editCount = 0;
-    nodes.uploads.length = 0;
-    collectSceneNodes(scene, true, false, false, nodes);
-    // Streaming storage uploads as written, before its batch joins the scene.
-    for (const queue of nodes.uploads) {
-      for (const source of queue) source.uploadPending(renderer);
-      queue.clear();
-    }
-    nodes.uploads.length = 0;
-    const { meshes, shownMeshes, edits } = nodes;
-    const meshCount = nodes.meshCount;
-    meshes.length = meshCount;
-    edits.length = nodes.editCount;
-    const frameContext = this.frameContext;
-    frameContext.time = this.time;
-    frameContext.deltaTime = this.deltaTime;
-    frameContext.shrinkResources = shrinkResources;
-    let sceneMayChange = false;
-    for (let index = 0; index < meshCount; index++) {
-      const mesh = meshes[index];
-      if (
-        (frameCallbacks && mesh.onFrame != null) ||
-        mesh.frameUpdate !== SplatMesh.prototype.frameUpdate
-      )
-        sceneMayChange = true;
-      mesh.frameUpdate(frameContext, frameCallbacks);
-    }
-    // A frame callback, or a subclass's own frame update, may add, remove or
-    // hide objects; only then walk the scene again.
+    const shownMeshes = nodes.shownMeshes;
+    // A frame callback or custom frame update may have changed visibility or membership.
     if (sceneMayChange) {
       nodes.shownCount = 0;
       collectShownMeshes(scene, nodes);
+      shownMeshes.length = nodes.shownCount;
     }
-    const shownCount = nodes.shownCount;
-    shownMeshes.length = shownCount;
     const native = usesNativeWebGPU(renderer);
     // Native WebGPU prepares in place: `previous` is this accumulator, so read
     // each previous entry before writing the new one over it.
@@ -313,33 +346,31 @@ export class SplatAccumulator {
     let mapped = 0;
     let splatsUpdated = false;
     let mappingUpdated = false;
+    let canReuseOrder = true;
     let sortUpdated = false;
     this.numSplats = 0;
-    for (let index = 0; index < shownCount; index++) {
+    for (let index = 0; index < shownMeshes.length; index++) {
       const node = shownMeshes[index];
-      // Mesh opacity is the final multiplier after SDF opacity edits, so zero
-      // remains fully transparent even when an SDF sets or adds opacity.
       if (!node.splats || !(node.opacity > 0)) continue;
       const count = node.numSplats;
+      // Meshes without data reserve no range: native sorting reads every
+      // index below numSplats.
+      if (count <= 0) continue;
+      setKeepSortCenters(node.splats.sortCenterOwner, !native);
       const base = maxSplats;
       maxSplats += native
         ? count
         : Math.ceil(count / SPLAT_TEX_WIDTH) * SPLAT_TEX_WIDTH;
-      // Meshes without data reserve no range: native sorting reads every
-      // index below numSplats.
-      if (count <= 0) continue;
       const last = previousMapping[mapped];
-      if (
-        last === undefined ||
-        last.node !== node ||
+      mappingUpdated ||=
+        last?.node !== node ||
         last.base !== base ||
         last.count !== count ||
-        last.mappingVersion !== node.mappingVersion
-      ) {
-        mappingUpdated = true;
-      } else {
-        if (last.version !== node.version) splatsUpdated = true;
-        if (last.sortVersion !== node.sortVersion) sortUpdated = true;
+        last.mappingVersion !== node.mappingVersion;
+      if (!mappingUpdated) {
+        splatsUpdated ||= last.version !== node.version;
+        sortUpdated ||= last.sortVersion !== node.sortVersion;
+        canReuseOrder &&= canReuseMeshOrder(last, node);
       }
       // Reuse pose snapshots when native WebGPU rebuilds this mapping in place.
       mapping[mapped] ??= { matrixWorld: new THREE.Matrix4() };
@@ -348,6 +379,7 @@ export class SplatAccumulator {
       entry.matrixWorld.copy(node.matrixWorld);
       entry.source = node.splats;
       entry.version = node.version;
+      entry.fadeVersion = node.fadeVersion;
       entry.sortVersion = node.sortVersion;
       entry.centerVersion = node.centerVersion;
       entry.mappingVersion = node.mappingVersion;
@@ -358,7 +390,8 @@ export class SplatAccumulator {
     }
     mapping.length = mapped;
     if (mapped !== previousCount) mappingUpdated = true;
-    if (mappingUpdated) splatsUpdated = sortUpdated = true;
+    sortUpdated ||= mappingUpdated;
+    splatsUpdated ||= mappingUpdated;
     const shViewChanged =
       !this.viewOrigin.equals(previousOrigin) && hasViewDependentColor(mapping);
     this.version = previousVersion + (splatsUpdated || shViewChanged ? 1 : 0);
@@ -366,6 +399,7 @@ export class SplatAccumulator {
     return {
       version: this.version,
       sortUpdated,
+      compatibleMeshChanges: splatsUpdated && !mappingUpdated && canReuseOrder,
       requiredMaxSplats: getTextureSize(
         Math.max(1, maxSplats),
         native ? 256 : 1,
@@ -384,10 +418,17 @@ export class SplatAccumulator {
     };
   }
   static emptyTexture = emptySplatTexture;
-  static emptyTextures = [
-    SplatAccumulator.emptyTexture,
-    SplatAccumulator.emptyTexture,
-  ];
+  static emptyTextures = [SplatAccumulator.emptyTexture, emptySplatTexture2];
+}
+// Each load belongs to one backend; WebGL display and capture share its snapshots.
+function setKeepSortCenters(owner, keep) {
+  if (owner.keepSortCenters === keep) return;
+  if (owner.keepSortCenters !== undefined)
+    throw new Error(
+      "Reload the splat source when switching between native WebGPU and WebGL.",
+    );
+  owner.keepSortCenters = keep;
+  if (!keep) owner.discardSortCenters();
 }
 /**
  * Collects, in scene order: Splat meshes on the layers, those of them whose
@@ -406,7 +447,10 @@ function collectSceneNodes(
   const excluded = parentExcluded || nodes.excludedObjects?.has(node) === true;
   const isMesh = node instanceof SplatMesh;
   const uploads = node[PENDING_UPLOADS];
-  if (uploads?.size) nodes.uploads.push(uploads);
+  if (uploads) {
+    setKeepSortCenters(uploads, nodes.keepSortCenters);
+    if (uploads.size) nodes.uploads.push(uploads);
+  }
   if (isMesh) {
     if (!excluded && (nodes.layerMask & node.layers.mask) !== 0) {
       nodes.meshes[nodes.meshCount++] = node;
@@ -440,9 +484,16 @@ function collectShownMeshes(node, nodes) {
     collectShownMeshes(children[index], nodes);
   }
 }
+function canReuseMeshOrder(entry, node) {
+  return (
+    entry.source === node.splats &&
+    entry.centerVersion === node.centerVersion &&
+    entry.fadeVersion === node.fadeVersion
+  );
+}
 function hasViewDependentColor(mapping) {
   for (const { node, source } of mapping) {
-    if (node.maxSh > 0 && (source?.getNumSh() ?? 0) > 0) return true;
+    if (node.maxSh > 0 && source.getNumSh() > 0) return true;
   }
   return false;
 }

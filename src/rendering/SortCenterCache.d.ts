@@ -1,21 +1,20 @@
+import type { SplatWorker } from "../runtime/SplatWorker.js";
 import type { SplatAccumulator } from "./SplatAccumulator.js";
-/** Tracks raw-center and matrix revisions cached by the sort worker. */
+/**
+ * Snapshots mesh layouts for one sort worker, which takes each source buffer
+ * once and returns it when unused.
+ */
 export declare class SortCenterCache {
-  private entries;
-  private freeMeshIds;
-  private nextMeshId;
-  private allocateMeshId;
+  private meshes;
+  private held;
+  private worker?;
+  private closing?;
+  private drop;
   dispose(): void;
-  prepare(current: SplatAccumulator): {
-    payload: {
-      centerUpdateRangeIndices: Uint32Array<ArrayBuffer>;
-      updateCenters: Float32Array<ArrayBuffer>;
-      matrixUpdateRangeIndices: Uint32Array<ArrayBuffer>;
-      updateMatrices: Float64Array<ArrayBuffer>;
-      rangeMeshIds: Uint32Array<ArrayBuffer>;
-      rangeBases: Uint32Array<ArrayBuffer>;
-      rangeCounts: Uint32Array<ArrayBuffer>;
-    };
-    commit: () => void;
-  };
+  /** Take every buffer back, then end the worker: before a shrink, or with its renderer. */
+  close(worker: SplatWorker): Promise<void>;
+  upload(
+    mapping: SplatAccumulator["mapping"],
+    worker: SplatWorker,
+  ): Promise<void>;
 }

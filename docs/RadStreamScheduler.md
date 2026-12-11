@@ -18,7 +18,7 @@ const streaming = new RadStreamScheduler({
 scene.add(streaming.group);
 streaming.setCamera(camera);
 streaming.setResolutionFromRenderer(camera, renderer); // Again after resizing.
-const sourceId = await streaming.addSource({ url: "/models/scene.rad" });
+const sourceId = streaming.addSource({ url: "/models/scene.rad" });
 
 renderer.setAnimationLoop(() => {
   streaming.update();
@@ -37,7 +37,7 @@ The three steps that matter:
 
 1. Add `streaming.group` to the scene. Move, rotate, scale, or hide the scene through this group.
 2. Register the camera and its resolution.
-3. Call `streaming.update()` before every render.
+3. Call `streaming.update()` before every render. In XR, follow one of the [WebXR update examples](#webxr).
 
 Streamed models support [SDF edits](SplatEdit.md) and [picking](SplatMesh.md#raycasting). Their data is read-only.
 
@@ -50,31 +50,31 @@ const streaming = new RadStreamScheduler({
   splatBudget: 3_000_000,
   maxConcurrentLoads: 4,
 });
-const building = await streaming.addSource({ url: "/models/building.rad" });
-const secondBuilding = await streaming.addSource({
+const building = streaming.addSource({ url: "/models/building.rad" });
+const secondBuilding = streaming.addSource({
   url: "/models/building.rad",
   transform: new THREE.Matrix4().makeTranslation(40, 0, 0),
 });
-const landscape = await streaming.addSource({ url: "/models/landscape.rad" });
+const landscape = streaming.addSource({ url: "/models/landscape.rad" });
 
 streaming.removeSource(secondBuilding);
 ```
 
-Each input can set `transform: THREE.Matrix4` to place its model relative to `streaming.group`; omitting it uses the identity. The matrix must be finite and invertible. The same URL can appear more than once as independent instances. Detail is chosen across the combined scene, and the inputs share the splat budget, loading concurrency, and both memory budgets. Each input retains its own SH degree, capped by `maxSh`, and uses memory according to that degree.
+Each input can set `transform: THREE.Matrix4` to place its model relative to `streaming.group`; omitting it uses the identity. The matrix must be finite and invertible. The same URL can appear more than once as independent instances. Detail is chosen across the combined scene, and the inputs share the splat budget, loading concurrency, and both memory budgets. Each input retains its own SH degree, capped by `maxSh`, and uses memory according to that degree. An input can override `lodBehindPenalty`; omitted, it follows the scheduler's setting.
 
 Each addition supplies one of `url`, `file`, or `fileBytes`, and its own `resolveFile`, `manager`, `requestHeader`, and `withCredentials` options. Use separate schedulers for inputs that need independent budgets.
 
-`addSource()` resolves to a stable ID when that input's metadata is ready. IDs are never renumbered or reused; `sourceIds` lists current IDs in insertion order, including pending additions. `removeSource(id)` immediately removes the input, cancels its pending work and returns whether it existed. Other inputs keep their loaded data and remain visible.
+`addSource()` returns a stable ID immediately. Await `streaming.getSource(id).initialized` for that input's metadata. IDs are never renumbered or reused; `sourceIds` lists current IDs in insertion order, including pending additions. `removeSource(id)` immediately removes the input, cancels its pending work and returns whether it existed. Other inputs keep their loaded data and remain visible.
 
-Move an input with `setSourceSettings(id, { transform })`; its loaded data is kept. `getSourceSettings(id)` returns a copy of the current settings.
+To change an input after adding it, use its [StreamSource](StreamSource.md) from `streaming.getSource(id)`. It moves the input, and replaces its [shader modifiers and edits](SplatEdit.md#streaming-inputs) without reloading:
 
 ```js
-streaming.setSourceSettings(building, {
-  transform: new THREE.Matrix4().makeTranslation(60, 0, 0),
-});
+streaming.getSource(building).setTransform(
+  new THREE.Matrix4().makeTranslation(60, 0, 0),
+);
 ```
 
-`firstRenderable` resolves when the first selected data is displayed; it does not wait for every input to finish loading. `getBoundingBox()` and `stats` describe the combined scene. `splatBudget` and both memory budgets must be large enough to hold the coarsest detail of every nonempty input.
+`firstRenderable` resolves when the first selected data is displayed; it does not wait for every input to finish loading. `stats` describes the combined scene. `splatBudget` and both memory budgets must be large enough to hold the coarsest detail of every nonempty input.
 
 ## Cameras and resolution
 
@@ -84,7 +84,7 @@ Register several cameras to load detail for all of them. They share one selectio
 
 ### WebXR
 
-Register `renderer.xr.getCamera()` in place of your camera. Detail is chosen for each eye at the headset's resolution, so no resolution is needed:
+Register `renderer.xr.getCamera()` in place of your camera. RAD selects detail from the midpoint between the eyes using their average viewing direction. It uses the finer detail scale from the two eye projections and their viewport sizes, so you can omit `setResolution()` in XR.
 
 ```js
 const xrCamera = renderer.xr.getCamera();
@@ -97,8 +97,30 @@ renderer.xr.addEventListener("sessionend", () => {
   streaming.setCamera(camera);
   streaming.setResolutionFromRenderer(camera, renderer);
 });
+```
+
+Choose one of the following loops so LOD uses the current frame's eye poses.
+
+**With automatic XR camera updates (default)**, call `streaming.update()` in `scene.onBeforeRender`. Three.js has already updated the eye cameras when this callback runs.
+
+```js
+scene.onBeforeRender = () => streaming.update();
 
 renderer.setAnimationLoop(() => {
+  renderer.render(scene, camera);
+});
+```
+
+**To update streaming before `renderer.render()`**, synchronize the eye cameras yourself. Pass the same application camera you use for rendering to `renderer.xr.updateCamera()`.
+
+```js
+renderer.xr.cameraAutoUpdate = false;
+
+renderer.setAnimationLoop(() => {
+  if (renderer.xr.isPresenting) {
+    camera.updateWorldMatrix(true, false);
+    renderer.xr.updateCamera(camera);
+  }
   streaming.update();
   renderer.render(scene, camera);
 });
@@ -108,13 +130,14 @@ renderer.setAnimationLoop(() => {
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `splatBudget` | `3_000_000` | Target number of Splats. Higher values show more detail and use more memory |
+| `splatBudget` | 1.5M mobile / 2.5M desktop | Target number of Splats. Higher values show more detail and use more memory |
+| `lodBehindPenalty` | `5` | Content directly behind a camera is treated as this many times farther away, easing off toward its sides. `1` treats all directions alike. Must be finite and at least `1` |
 | `maxSh` | `3` | Maximum SH degree to decode and store, an integer from `0` to `3`. Set at creation; `0` keeps only the base color |
 | `splatBudgetTolerance` | `0.1` | Allowed fractional overshoot of `splatBudget`. `0.1` allows up to 10% extra Splats; `0` keeps each new selection within `splatBudget`. Must be finite and nonnegative |
-| `maxResidentCpuBytes` | 2 GiB | CPU memory budget for cached data, in bytes. Set a positive integer when creating the scheduler |
-| `maxResidentGpuBytes` | 1 GiB | GPU memory budget for cached data, in bytes. Set a positive integer when creating the scheduler |
+| `maxResidentCpuBytes` | 512 MiB mobile / 2 GiB desktop | CPU memory budget for cached data, in bytes. Set a positive integer when creating the scheduler |
+| `maxResidentGpuBytes` | 256 MiB mobile / 1 GiB desktop | GPU memory budget for cached data, in bytes. Set a positive integer when creating the scheduler |
 | `fadeDurationMs` | `200` | Duration of the fade when the scene first appears and when detail changes; `0` switches instantly |
-| `cooldownMs` | `2000` | How long unused detail stays ready for reuse; it can be released sooner when either memory budget is reached. `0` releases it at once |
+| `cooldownMs` | `0` | How long to keep unused detail for reuse. Positive values delay release unless a memory budget is reached. |
 | `maxConcurrentLoads` | `4` | Maximum number of simultaneous loads |
 | `onChange` | — | Called when the scene needs a redraw |
 | `onError` | Logs to the console | Called when loading fails: `(error, url)` |
@@ -125,6 +148,9 @@ Each `addSource()` call accepts:
 | --- | --- | --- |
 | `url` / `file` / `fileBytes` | One required | URL, `Blob`/`File`, or complete `Uint8Array`/`ArrayBuffer` |
 | `transform` | Identity | Input placement in the group's coordinates, as a finite, invertible `THREE.Matrix4` |
+| `shaderModifiers` | `[]` | Ordered shader modifiers for this input, including meshes loaded later |
+| `edits` | `[]` | SDF edit groups for this input |
+| `lodBehindPenalty` | Scheduler value | Override how strongly detail behind the camera is reduced for this input. Must be finite and at least `1` |
 | `resolveFile` | Relative URLs | Supply the `.radc` pages of a split scene yourself: `(filename, signal) => URL \| Blob \| Uint8Array \| ArrayBuffer`, directly or as a promise |
 | `manager` | `THREE.DefaultLoadingManager` | Three.js loading manager, including its URL modifiers |
 | `requestHeader` / `withCredentials` | `{}` / `false` | Request settings. Sensitive settings are not sent to other origins |
@@ -133,26 +159,32 @@ Detail already on screen stays visible while its replacement loads, if both memo
 
 Memory grows as detail loads, up to the configured budgets; it is not reserved upfront. Detail that is no longer needed is released after `cooldownMs`, also while the scene is hidden, and loads again when needed. Actual use can stay somewhat below a budget.
 
-## Properties and methods
+## Properties
 
-| API | Description |
+| Property | Description |
 | --- | --- |
 | `group` | Group created by this scheduler to hold the streamed scene |
 | `splatBudget` | Change it at any time to adjust detail, even while the camera is still. Must be a positive integer |
+| `lodBehindPenalty` | Change how strongly detail behind the camera is reduced without reloading |
 | `maxSh` | Read-only SH decoding and storage limit chosen at creation |
 | `splatBudgetTolerance` | Change the allowed overshoot at any time without reloading. `0` forbids overshoot |
-| `addSource(options)` | Add an input; resolves to its stable ID once metadata is ready. Rejects for invalid or unsupported files |
-| `removeSource(id)` | Cancel and release one input immediately; returns whether it existed |
 | `sourceIds` | Current source IDs in insertion order, including pending additions |
 | `firstRenderable` | Resolves when the first data is on screen, or the scene is empty; rejects if the first data cannot be loaded. Keep updating and rendering while you wait |
-| `setCamera(camera)` / `deleteCamera(camera)` | Add or remove a camera that chooses detail. `hasCamera(camera)` and `cameras` report the registered ones |
+| `cameras` | Read-only. The registered cameras |
+| `stats` | Visible Splats, loading progress, and estimated CPU/GPU cache sizes (`residentCpuBytes` / `residentGpuBytes`) |
+
+## Methods
+
+| Method | Description |
+| --- | --- |
+| `addSource(options)` | Add an input and return its stable ID immediately |
+| `removeSource(id)` | Cancel and release one input immediately; returns whether it existed |
+| `setCamera(camera)` / `deleteCamera(camera)` / `hasCamera(camera)` | Add or remove a camera that chooses detail, or check whether one is registered |
 | `setResolution(camera, width, height)` | Set a registered camera's size in CSS pixels; also accepts a `THREE.Vector2` |
 | `setResolutionFromRenderer(camera, renderer)` | Set a registered camera's size from `renderer.getSize()` |
 | `update()` | Advance detail selection, loading, and fades. Call it before every render; it throws if no camera is registered |
-| `setSourceSettings(id, settings)` / `getSourceSettings(id)` | Change an input's `transform` without reloading, or read a copy of its settings |
-| `getBoundingBox()` | Approximate box around the scene, in the group's coordinates; empty until the first data loads |
-| `stats` | Visible Splats, loading progress, and estimated CPU/GPU cache sizes (`residentCpuBytes` / `residentGpuBytes`) |
-| `dispose()` | Stop loading and release the scene. Pending additions and `firstRenderable` reject with `AbortError` |
+| `getSource(id)` | Return the [StreamSource](StreamSource.md) for this ID, including pending additions. Returns `undefined` for unknown or removed IDs |
+| `dispose()` | Stop loading and release the scene. Pending `source.initialized` and `firstRenderable` promises reject with `AbortError` |
 
 ### On-demand rendering
 
@@ -162,14 +194,14 @@ New data reaches the screen only when you render, so keep rendering while waitin
 
 ### Picking
 
-Hits from a streamed scene refer to the detail that is currently shown. Read the hit Splat before the streaming selection updates, since its index can change:
+`hit.index` is the Splat's [index](Splats.md#indices) in the whole RAD model, and stays the same when the detail changes. You can keep a hit and read its Splat later, for as long as that Splat is shown. `getSplat()` returns `undefined` once it is no longer shown or its input has been removed, so check the result:
 
 ```js
 const hits = raycaster.intersectObject(streaming.group, true);
 if (hits.length && hits[0].index !== undefined) {
   const hit = hits[0];
   const splat = hit.object.splats.getSplat(hit.index);
-  console.log(splat, hit.point);
+  if (splat) console.log(splat, hit.point);
 }
 ```
 

@@ -1,24 +1,27 @@
 import * as THREE from "three";
 import { SplatWorker } from "../runtime/SplatWorker.js";
+import {
+  getMeanViewMatrix,
+  getPoseViews,
+  isStandaloneCamera,
+} from "../utils/cameraViews.js";
 import { resolveTimer } from "../utils/three.js";
 import { MaterialState } from "./MaterialState.js";
 import { SortCenterCache } from "./SortCenterCache.js";
 import { SplatAccumulator } from "./SplatAccumulator.js";
 import { SplatGeometry } from "./SplatGeometry.js";
+import { SplatModifierPrograms } from "./SplatModifierPrograms.js";
 import { configureSplatOutput, createSplatBackend } from "./backend.js";
+import { compileModifierMaterials } from "./compileModifierMaterials.js";
 import {
   assertSupportedRenderer,
-  getMeanViewPose,
   getRenderFrame,
-  getViews,
   isWebGPURenderer,
 } from "./rendererUtils.js";
 import { DEFAULT_MIN_ALPHA, makeSplatUniforms } from "./uniforms.js";
 const renderToViewScaleTmp = new THREE.Vector3();
 const renderToViewMatrixTmp = new THREE.Matrix4();
 const renderTranslationTmp = new THREE.Matrix4();
-const headPositionTmp = new THREE.Vector3();
-const headTargetTmp = new THREE.Vector3();
 const UNSUPPORTED_CAMERA =
   "GaussianSplatRenderer draws ArrayCamera only for WebXR; render other views with separate cameras";
 /**
@@ -36,10 +39,7 @@ function isXRCamera(camera, renderer) {
  * of an ArrayCamera separately, as a camera with a viewport.
  */
 function isSupportedCamera(camera, renderer) {
-  return (
-    isXRCamera(camera, renderer) ||
-    (!camera.isArrayCamera && camera.viewport === undefined)
-  );
+  return isStandaloneCamera(camera) || isXRCamera(camera, renderer);
 }
 function assertSupportedCamera(camera, renderer) {
   if (!isSupportedCamera(camera, renderer)) throw new Error(UNSUPPORTED_CAMERA);
@@ -81,11 +81,10 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this.lastFrame = -1;
     this.updateTimeoutId = -1;
     this.orderingBuffer = new Uint32Array(0);
-    // A CPU ordering matching the displayed accumulator; unsorted stochastic
-    // updates display without one.
-    this.orderingReady = false;
+
     // Mean pose of the WebXR eyes; see getGenerationCamera().
     this.headCamera = new THREE.PerspectiveCamera();
+    this.headCamera.matrixAutoUpdate = false;
     this.maxSplats = 0;
     this.activeSplats = 0;
     this.accumulators = [];
@@ -96,8 +95,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this.sortedCenter = new THREE.Vector3().setScalar(Number.NEGATIVE_INFINITY);
     this.sortedDir = new THREE.Vector3().setScalar(0);
     this.sortCenterCache = new SortCenterCache();
-    this.sortStateRevision = 0;
-    this.uploadedSortStateRevision = -1;
+    this.sortStateDirty = true;
     this.updateRunning = false;
     this.updatePromise = Promise.resolve();
     this.queuedUpdate = null;
@@ -107,6 +105,10 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this.viewportSize = new THREE.Vector4();
     this.renderer = options.renderer;
     this.backend = backend;
+    // Programs of modifier lists, cached until released.
+    this.modifierPrograms = new SplatModifierPrograms();
+    this.modifierScene = null;
+    this.onShaderModifierChanged = () => this.setDirty();
     this.uniforms = uniforms;
     this.sortedBlending = material.blending;
     this._depthTest = options.depthTest ?? true;
@@ -117,7 +119,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this._stochastic = stochastic;
     this.autoAdvanceStochasticSample =
       options.autoAdvanceStochasticSample ?? true;
-    this._stochasticSort = options.stochasticSort ?? true;
+
     this.stochasticFrame = stochastic;
     this.applyMaterialState(this.stochasticFrame);
     // Disable frustum culling because we want to always draw them all
@@ -135,6 +137,8 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this.minAlpha = options.minAlpha ?? DEFAULT_MIN_ALPHA;
     this.preBlurAmount = options.preBlurAmount ?? 0.3;
     this.blurAmount = options.blurAmount ?? 0.0;
+    this.focusDistance = options.focusDistance ?? 10;
+    this.apertureRadius = options.apertureRadius ?? 0;
     this.clipXY = options.clipXY ?? 1.25;
     this.focalAdjustment = options.focalAdjustment ?? 2.0;
     this.sortRadial = options.sortRadial ?? false;
@@ -143,20 +147,52 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     const { timer, ownsTimer } = resolveTimer(options.timer);
     this.timer = timer;
     this.ownsTimer = ownsTimer;
-    this.display = new SplatAccumulator();
+    this.display = new SplatAccumulator(this.modifierPrograms);
     this.current = this.display;
     if (backend.kind !== "webgpu") {
-      this.accumulators.push(new SplatAccumulator());
+      this.accumulators.push(new SplatAccumulator(this.modifierPrograms));
     }
     if (backend.kind === "webgpu") {
       backend.projection.ready.then(() => {
         if (!this.disposed) this.setDirty();
       });
-      // XR session end can reclaim the second eye's work storage.
-      backend.projection.onViewsReleased = () => {
+      // XR warmup and session end can require a new draw.
+      backend.projection.onViewsChanged = () => {
         if (!this.disposed) this.setDirty();
       };
     }
+  }
+  async prepareShaderModifiers(modifiers) {
+    const program = await this.modifierPrograms.prepare(modifiers, (program) =>
+      this.backend.kind === "webgpu"
+        ? this.backend.projection.compileModifierProgram(program)
+        : compileModifierMaterials(this.renderer, program),
+    );
+    if (
+      program &&
+      this.backend.kind === "webgpu" &&
+      this.renderer.xr.isPresenting &&
+      !program.disposed
+    )
+      await this.backend.projection.stereo.prepare(program);
+  }
+  getCachedShaderModifiers() {
+    return this.modifierPrograms.getCachedModifiers();
+  }
+  releaseShaderModifiers(modifiers) {
+    this.modifierPrograms.release(modifiers);
+  }
+  setModifierScene(scene) {
+    if (scene === this.modifierScene) return;
+    this.modifierScene?.removeEventListener(
+      "splatModifierChanged",
+      this.onShaderModifierChanged,
+    );
+    this.modifierScene = scene;
+    scene?.addEventListener(
+      "splatModifierChanged",
+      this.onShaderModifierChanged,
+    );
   }
   raycast(_raycaster, _intersects) {}
   static makeUniforms() {
@@ -165,15 +201,20 @@ export class GaussianSplatRenderer extends THREE.Mesh {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.setModifierScene(null);
     this.queuedUpdate = null;
     clearTimeout(this.updateTimeoutId);
     this.updateTimeoutId = -1;
     super.dispose();
-    this.resetSortWorker();
+    // The sources outlive this renderer: its sort worker hands their buffers back.
+    if (this.sortWorker) void this.sortCenterCache.close(this.sortWorker);
+    this.sortWorker = null;
     this.orderingBuffer = new Uint32Array(0);
-    this.orderingReady = false;
+
     this.maxSplats = 0;
     this.activeSplats = 0;
+    // Programs release their nodes before the backend frees shared storage.
+    this.modifierPrograms.dispose();
     this.backend.dispose();
     this.uniforms.stochasticNoise.value.dispose();
     const accumulators = new Set();
@@ -198,24 +239,10 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.onDirty?.();
     }
   }
-  resetSortWorker() {
-    this.sortWorker?.dispose();
-    this.sortWorker = null;
-    this.sortCenterCache.dispose();
-    this.uploadedSortStateRevision = -1;
-  }
-  /**
-   * Frees the worker, its sort state and the ordering, which unsorted draws
-   * never read. Re-enabling sorting reallocates them and uploads centers.
-   */
-  releaseOrdering() {
-    this.resetSortWorker();
-    if (this.backend.kind !== "webgpu") this.backend.releaseOrdering();
-    this.orderingBuffer = new Uint32Array(0);
-    this.maxSplats = 0;
-  }
   takeAccumulator() {
-    return this.accumulators.pop() ?? new SplatAccumulator();
+    return (
+      this.accumulators.pop() ?? new SplatAccumulator(this.modifierPrograms)
+    );
   }
   releaseAccumulator(accumulator) {
     this.accumulators.push(accumulator);
@@ -226,13 +253,10 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     }
   }
   /**
-   * Draw stochastically exactly while the displayed accumulator was generated
-   * for it: only stochastic accumulators carry sampling seeds, and only
-   * sorted ones a back-to-front order. WebGL backends therefore switch modes
-   * once an update for the new mode is displayed. Native WebGPU switches at
-   * the update boundary too, keeping mode changes outside an active draw.
+   * WebGL switches draw mode when an accumulator for the new mode is displayed.
+   * Native WebGPU switches at the update boundary, outside an active draw.
    */
-  syncStochasticFrame() {
+  syncDrawState() {
     const active =
       this.backend.kind === "webgpu" || this.display.numSplats === 0
         ? this._stochastic
@@ -259,13 +283,15 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       wasOpaque !== isOpaqueMaterial(material)
     ) {
       material.premultipliedAlpha = this._premultipliedAlpha;
+      if (material.isRawShaderMaterial)
+        material.defines.PREMULTIPLIED_ALPHA = this._premultipliedAlpha;
       material.needsUpdate = true;
     }
     this.materialState.record(material);
   }
   runAutomaticUpdate(request, insideDraw = false) {
     try {
-      void this.updateInternal(request, insideDraw).catch((error) =>
+      void this.updateInternal(request, insideDraw, true).catch((error) =>
         this.reportRenderError(error),
       );
     } catch (error) {
@@ -286,6 +312,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.reportRenderError(error);
       this.geometry.setIndirect(null);
       this.geometry.instanceCount = 0;
+      this.dirty = false;
     } finally {
       // Generation can render nested quads, advancing Three's render counter.
       this.lastFrame = getRenderFrame(renderer);
@@ -302,6 +329,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.geometry.instanceCount = 0;
       return;
     }
+    const material = this.material;
     const frame = getRenderFrame(renderer);
     const isNewFrame = frame !== this.lastFrame;
     this.lastFrame = frame;
@@ -310,27 +338,28 @@ export class GaussianSplatRenderer extends THREE.Mesh {
         this.stochasticSample = (this.stochasticSample + 1) >>> 0;
       }
     }
+    const xrView = isXRCamera(camera, renderer);
+    const updateCamera = xrView ? renderer.xr.getCamera() : camera;
+    const poseViews = getPoseViews(updateCamera);
+    if (!poseViews.length) {
+      this.geometry.setIndirect(null);
+      this.geometry.instanceCount = 0;
+      return;
+    }
+    // Classic WebGL draws each eye separately; node backends select viewport
+    // uniforms per eye in the shader. XR preparation uses the first ready eye.
+    const viewport = camera.viewport ?? poseViews[0].viewport;
     const currentRenderTarget = renderer.getRenderTarget();
-    if (currentRenderTarget) {
-      this.renderSize.set(
-        currentRenderTarget.viewport.z,
-        currentRenderTarget.viewport.w,
-      );
+    const renderViewport = viewport ?? currentRenderTarget?.viewport;
+    if (renderViewport) {
+      this.renderSize.set(renderViewport.z, renderViewport.w);
     } else {
       renderer.getViewport(this.viewportSize);
       this.renderSize
         .set(this.viewportSize.z, this.viewportSize.w)
         .multiplyScalar(renderer.getPixelRatio());
     }
-    const xrView = isXRCamera(camera, renderer);
-    const updateCamera = xrView ? renderer.xr.getCamera() : camera;
-    // Classic WebGL draws each eye separately; node backends select viewport
-    // uniforms per eye in the shader. XR preparation uses the first eye's size.
-    const viewport =
-      camera.viewport ??
-      (xrView ? getViews(updateCamera)[0].viewport : undefined);
     this.uniforms.viewportOrigin.value.set(viewport?.x ?? 0, viewport?.y ?? 0);
-    if (viewport) this.renderSize.set(viewport.z, viewport.w);
     this.uniforms.renderSize.value.copy(this.renderSize);
     // Accumulator generation inside this draw would reset a classic WebGL
     // eye viewport and must not delay XR frames.
@@ -365,22 +394,10 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     this.uniforms.near.value = typedCamera.near;
     this.uniforms.far.value = typedCamera.far;
     const display = this.display;
-    // Native WebGPU prepares current poses before every draw.
-    if (this.autoUpdate && renderNested) {
-      display.refreshTransforms(renderer);
-    }
     this.uniforms.renderOrigin.value.copy(display.viewOrigin);
     const geometry = this.geometry;
-    // CPU orderings exist only while they match the displayed accumulator.
-    this.uniforms.stochasticOrdering.value =
-      this.stochasticSort &&
-      (this.backend.kind === "webgpu" || this.orderingReady);
-    const splatCount =
-      this.stochasticFrame && !this.uniforms.stochasticOrdering.value
-        ? display.numSplats
-        : this.activeSplats;
-    geometry.setSplatCount(splatCount);
-    this.uniforms.splatCount.value = splatCount;
+    geometry.setSplatCount(this.activeSplats);
+    this.uniforms.splatCount.value = this.activeSplats;
     // Keep rig scale: Camera.matrixWorldInverse can strip it in Three.js.
     renderToViewMatrixTmp
       .copy(camera.matrixWorld)
@@ -411,6 +428,16 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     );
     this.uniforms.preBlurAmount.value = this.preBlurAmount;
     this.uniforms.blurAmount.value = this.blurAmount;
+    const lens = this.uniforms.depthOfField.value;
+    if (this.apertureRadius > 0 && this.focusDistance > 0) {
+      // A uniform aperture disk has a standard deviation of half its radius.
+      lens.set(
+        this.focusDistance,
+        (0.5 * this.apertureRadius) / this.focusDistance,
+      );
+    } else {
+      lens.set(0, 0);
+    }
     this.uniforms.clipXY.value = this.clipXY;
     this.uniforms.focalAdjustment.value = this.focalAdjustment;
     this.uniforms.stochastic.value = this.stochasticFrame;
@@ -428,6 +455,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
         geometry,
         this.sortRadial,
         this.fastSort,
+        poseViews,
       );
     } else {
       const splatTextures = display.getTextures();
@@ -436,15 +464,19 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.uniforms.stochasticSeeds.value = display.getStochasticSeeds();
     }
     this.dirty = false;
+    // Three selected the draw material before mesh frame callbacks ran.
+    if (this.material !== material) this.setDirty();
   }
   clearSplats() {
     this.activeSplats = 0;
     this.display.numSplats = 0;
     this.display.mapping = [];
-    this.syncStochasticFrame();
+    this.syncDrawState();
     this.setDirty();
   }
   async update({ scene, camera, excludedObjects }) {
+    // A frame already scheduled during teardown may still call update().
+    if (this.disposed) return;
     assertSupportedCamera(camera, this.renderer);
     this.reportedRenderError = "";
     if (this.backend.kind === "webgpu") {
@@ -460,6 +492,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
   }
   /** Updates the scene and compacts work and edit storage while retaining compiled kernels. */
   async shrinkResources({ scene, camera }) {
+    if (this.disposed) return;
     assertSupportedCamera(camera, this.renderer);
     this.reportedRenderError = "";
     await this.updateInternal({
@@ -469,20 +502,19 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     });
     if (this.backend.kind === "webgpu") {
       // An update can replace the accumulator while startup slots compile.
-      await this.backend.projection.shrinkResources(
-        () => this.current.numSplats,
-      );
+      await this.backend.projection.shrinkResources(() => this.current);
     }
     if (this.disposed) return;
     this.setDirty();
   }
-  updateInternal(request, insideDraw = false) {
+  updateInternal(request, insideDraw = false, automatic = false) {
     if (this.disposed) return Promise.resolve();
+    this.setModifierScene(request.scene);
     if (this.backend.kind === "webgpu") {
       const { scene, shrinkResources } = request;
       // Three.js updates the scene's world matrices before it draws.
       if (!insideDraw && scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
-      if (!request.camera.isArrayCamera)
+      if (isStandaloneCamera(request.camera))
         request.camera.updateWorldMatrix(true, false);
       const camera = this.getGenerationCamera(request.camera);
       if (this.ownsTimer) this.timer.update();
@@ -515,7 +547,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.activeSplats = this.current.numSplats;
       this.maxSplats = requiredMaxSplats;
       this.sortDirty = false;
-      this.syncStochasticFrame();
+      this.syncDrawState();
       if (
         shrinkResources ||
         viewChanged ||
@@ -525,14 +557,30 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       }
       return Promise.resolve();
     }
-    const pending = this.queuedUpdate;
-    const shrinkResources =
-      request.shrinkResources || (pending?.shrinkResources ?? false);
+    const refreshDuringSort = this.sorting && !request.shrinkResources;
+    if (refreshDuringSort) {
+      this.updateWebGLFrame(request.scene, request.camera, this.frameCallbacks);
+      this.display.updateMeshes({
+        ...request,
+        renderer: this.renderer,
+        timer: this.timer,
+        layerCamera: request.camera,
+        frameCallbacks: this.frameCallbacks,
+      });
+      const changed = this.display.refreshMeshChanges(this.renderer);
+      // A new mapping or mode can still become the display when the sort returns.
+      if (this.current !== this.display)
+        this.current.refreshMeshChanges(this.renderer);
+      if (changed) this.setDirty();
+      // Sort completion requests the next automatic frame. Explicit updates
+      // still resolve after their requested mapping and ordering are ready.
+      if (automatic) return Promise.resolve();
+    }
     this.queuedUpdate = {
-      scene: request.scene,
-      camera: request.camera,
-      shrinkResources,
-      excludedObjects: request.excludedObjects,
+      ...request,
+      frameCallbacks: this.frameCallbacks && !refreshDuringSort,
+      shrinkResources:
+        request.shrinkResources || !!this.queuedUpdate?.shrinkResources,
     };
     if (!this.updateRunning) {
       this.updateRunning = true;
@@ -552,30 +600,27 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.updateRunning = false;
     }
   }
+  updateWebGLFrame(scene, camera, frameCallbacks) {
+    if (scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
+    if (isStandaloneCamera(camera)) camera.updateWorldMatrix(true, false);
+    if (this.ownsTimer && frameCallbacks) this.timer.update();
+  }
   async performUpdate({
     scene,
     camera: updateCamera,
+    frameCallbacks,
     shrinkResources,
     excludedObjects,
   }) {
     const next = this.takeAccumulator();
     const renderer = this.renderer;
-    if (scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
-    if (!updateCamera.isArrayCamera)
-      updateCamera.updateWorldMatrix(true, false);
-    if (this.ownsTimer) {
-      this.timer.update();
-    }
+    this.updateWebGLFrame(scene, updateCamera, frameCallbacks);
     // Read the mode when the update runs; queued requests may predate a switch.
-    // Back-to-front for blending, front-to-back for stochastic overdraw, or
-    // source order for unsorted stochastic draws.
-    const mode = !this._stochastic
-      ? "back"
-      : this.stochasticSort
-        ? "front"
-        : "identity";
+    const stochastic = this._stochastic;
+    const modeChanged = stochastic !== this.sortedStochastic;
     // One viewpoint generates and sorts: the camera, or the WebXR head.
-    const camera = this.getGenerationCamera(updateCamera);
+    const views = getPoseViews(updateCamera);
+    const camera = this.getGenerationCamera(updateCamera, views);
     const center = new THREE.Vector3().setFromMatrixPosition(
       camera.matrixWorld,
     );
@@ -583,18 +628,15 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       .setFromMatrixColumn(camera.matrixWorld, 2)
       .normalize()
       .negate();
-    const moveTolerance =
-      0.001 * getCameraWorldScale(getViews(updateCamera)[0]);
+    const moveTolerance = 0.001 * getCameraWorldScale(views[0] ?? camera);
     const viewChanged =
-      mode !== this.sortedMode ||
-      (mode === "back" &&
+      modeChanged ||
+      (!stochastic &&
         (this.sortRadial !== this.sortedRadial ||
           this.fastSort !== this.sortedFastSort)) ||
       center.distanceTo(this.sortedCenter) > moveTolerance ||
-      (mode !== "identity" &&
-        (mode === "front" || !this.sortRadial) &&
+      ((stochastic || !this.sortRadial) &&
         direction.dot(this.sortedDir) < 0.999);
-    const previousVersion = this.current.version;
     let preparation;
     try {
       preparation = next.prepareGenerate({
@@ -604,7 +646,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
         camera,
         layerCamera: updateCamera,
         previous: this.current,
-        frameCallbacks: this.frameCallbacks,
+        frameCallbacks,
         shrinkResources,
         excludedObjects,
       });
@@ -617,82 +659,57 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       shrinkResources &&
       this.backend.getOrderingCapacity(requiredMaxSplats) < this.maxSplats;
     const doUpdate =
+      stochastic !== this.current.hasStochasticSeeds ||
       shrinkResources ||
-      mode !== this.sortedMode ||
+      modeChanged ||
       center.distanceTo(this.current.viewOrigin) > moveTolerance ||
-      version !== previousVersion;
+      version !== this.current.version;
     const needsSort = orderingNeedsShrink || viewChanged || sortUpdated;
-    // Unsorted stochastic draws read source indices directly.
-    const skipSort = mode === "identity";
     if (!doUpdate) {
-      this.current.viewDirection.copy(direction);
-      this.sortDirty ||= needsSort;
+      if (sortUpdated) {
+        // The textures already contain this pose from an in-flight mesh refresh.
+        // Give the worker the new pose snapshot without regenerating those textures.
+        const previousMapping = this.current.mapping;
+        this.current.mapping = next.mapping;
+        next.mapping = previousMapping;
+      }
       this.releaseAccumulator(next);
+      this.current.viewDirection.copy(direction);
     } else {
+      const showMeshChanges =
+        this.autoUpdate &&
+        this.current === this.display &&
+        !modeChanged &&
+        preparation.compatibleMeshChanges;
+      const showNext =
+        this.display.mappingVersion === next.mappingVersion &&
+        (!needsSort || showMeshChanges);
       try {
-        generate(shrinkResources, mode !== "back");
+        generate(shrinkResources, stochastic);
+        // Keep each compatible mesh live even when a different batch needs a new order.
+        if (!showNext && this.autoUpdate)
+          this.display.refreshMeshChanges(renderer);
       } catch (error) {
         this.releaseAccumulator(next);
         throw error;
       }
-      if (sortUpdated) {
-        this.sortStateRevision += 1;
-      }
-      if (skipSort) {
-        this.releaseAccumulator(this.display);
-        if (this.current !== this.display) {
-          this.releaseAccumulator(this.current);
-        }
-        // The stochastic shader reads identity indices, so the latest generated
-        // accumulator is immediately displayable without a matching ordering.
-        this.display = next;
-      } else if (
-        this.display.mappingVersion === next.mappingVersion &&
-        !needsSort
-      ) {
-        // Appearance-only update: the mapping and existing sort order are
-        // still valid, so display the new accumulator immediately.
+      if (showNext) {
         this.releaseAccumulator(this.display);
         this.display = next;
-      } else {
-        if (this.display !== this.current) {
-          // The previous current is not being displayed, so replace it
-          this.releaseAccumulator(this.current);
-        }
-      }
+      } else if (this.display !== this.current)
+        this.releaseAccumulator(this.current);
       this.current = next;
-      // Appearance-only updates can reuse the current ordering. Preserve an
-      // already pending sort, but do not enqueue a new one unless depth or the
-      // mapping may have changed.
-      this.sortDirty ||= needsSort;
-      this.setDirty();
     }
-    if (skipSort) {
-      // No ordering matches the displayed accumulator. Record the view it
-      // was generated for, so later frames compare against it as they do
-      // against a sort and only real view or mode changes regenerate it.
-      this.sortDirty = false;
-      this.activeSplats = this.display.numSplats;
-      this.orderingReady = false;
-      if (doUpdate) {
-        this.sortedMode = mode;
-        this.sortedCenter.copy(center);
-        this.sortedDir.copy(direction);
-      }
-      if (shrinkResources) {
-        this.releaseOrdering();
-        this.disposeOversizedAccumulators(this.current.maxSplats);
-      }
-      this.syncStochasticFrame();
-      return;
-    }
+    this.sortStateDirty ||= sortUpdated;
+    this.sortDirty ||= needsSort;
+    this.syncDrawState();
+    if (doUpdate) this.setDirty();
     await this.driveSort(
       orderingNeedsShrink,
       // Switch modes without waiting for the sort interval.
       shrinkResources || this.stochasticFrame !== this._stochastic,
-      mode,
+      stochastic,
     );
-    this.syncStochasticFrame();
     if (shrinkResources) {
       this.disposeOversizedAccumulators(this.current.maxSplats);
     }
@@ -701,29 +718,18 @@ export class GaussianSplatRenderer extends THREE.Mesh {
    * Viewpoint for generation, spherical harmonics, the render origin and
    * sorting: the camera, or for WebXR eyes their mean pose, the shared head.
    */
-  getGenerationCamera(camera) {
-    const views = getViews(camera);
-    if (views.length < 2 || !isXRCamera(camera, this.renderer)) return views[0];
-    const position = headPositionTmp;
-    const target = headTargetTmp;
-    getMeanViewPose(views, position, target);
-    target.add(position);
+  getGenerationCamera(camera, views = getPoseViews(camera)) {
+    if (!isXRCamera(camera, this.renderer)) return camera;
     const head = this.headCamera;
-    head.matrixAutoUpdate = false;
-    head.matrix
-      .lookAt(
-        position,
-        target,
-        renderToViewScaleTmp.setFromMatrixColumn(views[0].matrixWorld, 1),
-      )
-      .setPosition(position);
+    // Explicit updates and resource compaction can run between tracked frames.
+    if (!views.length) return head;
+    getMeanViewMatrix(views, head.matrix);
     head.updateMatrixWorld(true);
     return head;
   }
-  async driveSort(shrinkOrdering, forceSort, mode) {
+  async driveSort(shrinkOrdering, forceSort, stochastic) {
     // WebGL updates await each sort before draining the next queued update.
-    if (this.disposed || this.backend.kind === "webgpu" || !this.sortDirty)
-      return;
+    if (this.disposed || !this.sortDirty) return;
     const now = performance.now();
     const nextSortTime = this.lastSortTime
       ? this.lastSortTime + this.minSortIntervalMs
@@ -736,8 +742,16 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     try {
       const sortRadial = this.sortRadial;
       const fastSort = this.fastSort;
-      if (shrinkOrdering || this.sortWorker?.disposed) this.resetSortWorker();
-      this.sortWorker ??= new SplatWorker();
+      if (shrinkOrdering && this.sortWorker) {
+        // The replacement worker receives the buffers this one hands back.
+        await this.sortCenterCache.close(this.sortWorker);
+        if (this.disposed) return;
+      }
+      if (this.sortWorker?.disposed) {
+        this.sortWorker = null;
+        this.sortStateDirty = true;
+      }
+      this.sortWorker ??= new SplatWorker(() => this.sortCenterCache.dispose());
       const sortWorker = this.sortWorker;
       const { numSplats, maxSplats } = current;
       const orderingMaxSplats = this.backend.getOrderingCapacity(maxSplats);
@@ -747,25 +761,19 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       if (this.orderingBuffer.length !== this.maxSplats) {
         this.orderingBuffer = new Uint32Array(this.maxSplats);
       }
-      const stateRevision = this.sortStateRevision;
-      const stateUpdate =
-        this.uploadedSortStateRevision !== stateRevision
-          ? this.sortCenterCache.prepare(current)
-          : undefined;
       const cameraPosition = current.viewOrigin.toArray();
       const direction = current.viewDirection.toArray();
-      if (!forceSort && now < nextSortTime) {
-        await new Promise((resolve) => setTimeout(resolve, nextSortTime - now));
+      if (this.sortStateDirty) {
+        await this.sortCenterCache.upload(current.mapping, sortWorker);
+        if (this.disposed) return;
+        this.sortStateDirty = false;
+      }
+      const delay = nextSortTime - performance.now();
+      if (!forceSort && delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
         if (this.disposed) return;
       }
       this.lastSortTime = performance.now();
-      if (stateUpdate) {
-        const { payload, commit } = stateUpdate;
-        await sortWorker.call("setSortCenterState", payload);
-        if (this.disposed) return;
-        commit();
-        this.uploadedSortStateRevision = stateRevision;
-      }
       // Every view, including both WebXR eyes, draws this one order.
       const { ordering, activeSplats } = await sortWorker.call(
         "sortCenters32",
@@ -775,7 +783,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
           direction,
           radial: sortRadial,
           fastSort,
-          frontSort: mode !== "back",
+          frontSort: stochastic,
           ordering: this.orderingBuffer,
         },
       );
@@ -798,11 +806,12 @@ export class GaussianSplatRenderer extends THREE.Mesh {
       this.sortedDir.fromArray(direction);
       this.sortedRadial = sortRadial;
       this.sortedFastSort = fastSort;
-      this.sortedMode = mode;
-      this.orderingReady = true;
+      this.sortedStochastic = stochastic;
+
       if (this.display !== current) {
         this.releaseAccumulator(this.display);
         this.display = current;
+        this.syncDrawState();
       }
       this.setDirty();
     } catch (error) {
@@ -815,7 +824,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
         this.releaseAccumulator(current);
         this.activeSplats = previousActiveSplats;
         this.sortDirty = false;
-        this.uploadedSortStateRevision = -1;
+        this.sortStateDirty = true;
       }
       throw error;
     } finally {
@@ -864,18 +873,6 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     }
     this.setDirty();
   }
-  get stochasticSort() {
-    return this._stochasticSort;
-  }
-  set stochasticSort(value) {
-    const nextValue = Boolean(value);
-    if (nextValue === this._stochasticSort) return;
-    this._stochasticSort = nextValue;
-    if (this._stochastic && this.backend.kind !== "webgpu") {
-      this.sortDirty = true;
-    }
-    this.setDirty();
-  }
   get stochastic() {
     return this._stochastic;
   }
@@ -890,7 +887,7 @@ export class GaussianSplatRenderer extends THREE.Mesh {
     const nextValue = Boolean(value);
     if (nextValue === this._stochastic) return;
     this._stochastic = nextValue;
-    if (this.display.numSplats === 0) this.syncStochasticFrame();
+    if (this.display.numSplats === 0) this.syncDrawState();
     this.sortDirty = true;
     this.setDirty();
   }

@@ -47,6 +47,9 @@ export declare function makeSplatUniforms(): {
   blurAmount: {
     value: number;
   };
+  depthOfField: {
+    value: THREE.Vector2;
+  };
   clipXY: {
     value: number;
   };
@@ -82,9 +85,6 @@ export declare function makeSplatUniforms(): {
     value: number;
   };
   stochastic: {
-    value: boolean;
-  };
-  stochasticOrdering: {
     value: boolean;
   };
 };

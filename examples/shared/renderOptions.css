@@ -1,8 +1,7 @@
 .options-panel {
-  bottom: clamp(4.2rem, 8vw, 5rem);
   z-index: 5;
   display: grid;
-  width: min(24rem, calc(100vw - 1.5rem));
+  width: min(22rem, calc(100vw - 1.5rem));
   grid-template-rows: auto minmax(0, 1fr) auto;
   overflow: hidden;
   border: 1px solid var(--viewer-border);
@@ -99,7 +98,7 @@
 
 .option-group-heading p {
   margin: 0.24rem 0 0;
-  color: #68707d;
+  color: var(--viewer-muted);
   font-size: 0.65rem;
   line-height: 1.4;
 }
@@ -112,7 +111,7 @@
   padding: 0.82rem 1.15rem;
   border-top: 1px solid rgb(255 255 255 / 8%);
   background: rgb(7 9 13 / 32%);
-  color: #646c78;
+  color: var(--viewer-muted);
   font-size: 0.62rem;
 }
 
@@ -160,7 +159,7 @@
 
 .option-copy p {
   margin: 0.22rem 0 0;
-  color: #717986;
+  color: var(--viewer-muted);
   font-size: 0.62rem;
   line-height: 1.42;
 }
@@ -179,7 +178,7 @@
   padding: 0.35rem 0.4rem;
   border: 1px solid rgb(255 255 255 / 13%);
   border-radius: 0.35rem;
-  background: #171b21;
+  background: var(--viewer-input);
   color: #d4d8df;
   font: inherit;
   font-size: 0.65rem;
@@ -252,18 +251,6 @@
 @keyframes options-enter {
   from {
     opacity: 0;
-    transform: translateX(0.65rem);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@media (max-width: 640px) {
-  .options-panel {
-    bottom: 5.3rem;
   }
 }
 

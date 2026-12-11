@@ -1,12 +1,14 @@
 import type * as THREE from "three";
 import type { SplatMesh } from "../scene/SplatMesh.js";
+import type { SplatModifierPrograms } from "./SplatModifierPrograms.js";
 import type { GaussianSplatCompatibleRenderer } from "./rendererUtils.js";
 export type SplatMapping = {
   node: SplatMesh;
   matrixWorld: THREE.Matrix4;
-  source: SplatMesh["splats"];
+  source: NonNullable<SplatMesh["splats"]>;
   version: number;
   sortVersion: number;
+  fadeVersion: number;
   centerVersion: number;
   mappingVersion: number;
   base: number;
@@ -31,18 +33,15 @@ export declare class SplatAccumulator {
   private fallbackGenerator;
   private readonly sceneNodes;
   private readonly frameContext;
-  constructor();
+  /** The renderer's shader modifier programs. */
+  readonly modifierPrograms: SplatModifierPrograms;
+  constructor(modifierPrograms: SplatModifierPrograms);
   dispose(): void;
   private disposeStorage;
   getTextures(): SplatDataTextures;
   getStochasticSeeds(): THREE.Texture;
   /** Whether this accumulator was generated for stochastic rendering. */
-  get hasStochasticSeeds(): boolean;
-  /**
-   * Regenerate moved meshes in place, without changing the source ranges used
-   * by an in-flight sort. WebGL backends only.
-   */
-  refreshTransforms(renderer: GaussianSplatCompatibleRenderer): void;
+  readonly hasStochasticSeeds: boolean;
   ensureGenerate({
     maxSplats,
     renderer,
@@ -70,6 +69,17 @@ export declare class SplatAccumulator {
     count: number;
     renderer: GaussianSplatCompatibleRenderer;
   }): void;
+  refreshMeshChanges(renderer: GaussianSplatCompatibleRenderer): boolean;
+  /** Returns whether frame updates may have changed which meshes are visible. */
+  updateMeshes(options: {
+    renderer: GaussianSplatCompatibleRenderer;
+    scene: THREE.Scene;
+    timer: THREE.Timer;
+    layerCamera: THREE.Camera;
+    frameCallbacks: boolean;
+    shrinkResources: boolean;
+    excludedObjects?: ReadonlySet<THREE.Object3D>;
+  }): boolean;
   prepareGenerate({
     renderer,
     scene,
@@ -93,6 +103,7 @@ export declare class SplatAccumulator {
   }): {
     version: number;
     sortUpdated: boolean;
+    compatibleMeshChanges: boolean;
     requiredMaxSplats: number;
     generate: (shrinkResources?: boolean, stochasticSeeds?: boolean) => void;
   };

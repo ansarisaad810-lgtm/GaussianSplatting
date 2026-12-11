@@ -35,6 +35,8 @@ Every option except `renderer` and `timer` is also a property, so you can change
 | `minAlpha` | `number` | `0.5 / 255` | Hide the parts of a Splat more transparent than this |
 | `preBlurAmount` | `number` | `0.3` | Enlarge and soften Splats. Use `0` for models trained with anti-aliasing |
 | `blurAmount` | `number` | `0` | Soften Splats while adjusting their opacity to compensate. For models trained with anti-aliasing, use `0.3` together with `preBlurAmount: 0` |
+| `focusDistance` | `number` | `10` | Distance along the camera's viewing direction to the plane of sharp focus, in world units |
+| `apertureRadius` | `number` | `0` | Perspective lens opening radius in world units. Increase it to soften foreground and background Splats. Zero disables depth of field |
 | `clipXY` | `number` | `1.25` | How far outside the view a Splat's center may be before the Splat is skipped; `1` cuts exactly at the edge |
 | `focalAdjustment` | `number` | `2` | Adjust the size of Splats on screen; higher values generally look sharper |
 
@@ -52,29 +54,36 @@ A Splat's radius on screen is limited automatically to the short side of the vie
 | `depthTest` | `boolean` | `true` | Let other geometry hide the Splats behind it |
 | `depthWrite` | `boolean` | `false` | Write Splat depth. Normally leave off, because most of a Splat is transparent |
 
-On native WebGPU, Splats are sorted before every draw. On WebGL, sorting finishes in the background: after the view changes, the previous order stays on screen until the new one is ready.
+On native WebGPU, Splats are sorted before every draw. On WebGL, mesh changes appear while sorting runs in the background, so a moving mesh may briefly use the previous blending order. Streaming fades and changes to or from zero mesh opacity wait for the pending sort to finish.
 
 ## Stochastic rendering options
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `stochastic` | `boolean` | `false` | Use stochastic rendering; smooth its noise with neural denoising |
-| `stochasticSort` | `boolean` | `true` | Sort Splats from front to back in stochastic rendering; `false` skips sorting |
+| `stochastic` | `boolean` | `false` | Use stochastic rendering, which draws Splats from front to back; smooth its noise with neural denoising |
 | `autoAdvanceStochasticSample` | `boolean` | `true` | Change the noise pattern on every render, including in WebXR |
 
 See [Stochastic rendering](StochasticRendering.md) for setup.
 
-## Properties and methods
+## Properties
 
-| API | Description |
+| Property | Type / default | Description |
+| --- | --- | --- |
+| `stochasticActive` | Read-only, `boolean` | Whether stochastic rendering is currently being drawn; it changes shortly after you set `stochastic` |
+| `stochasticSample` | `0` | Noise pattern index. Set `autoAdvanceStochasticSample = false` to control it yourself |
+| `synchronousSort` | Read-only, `boolean` | `true` when Splats are always sorted before they are drawn, as on native WebGPU |
+
+## Methods
+
+| Method | Description |
 | --- | --- |
 | `update({ scene, camera })` | Bring the Splats up to date with the scene and camera; returns a promise. Only needed with `autoUpdate = false` |
 | `shrinkResources({ scene, camera })` | Update, then release memory that is no longer needed, for example after removing models or SDF edits; returns a promise |
+| `prepareShaderModifiers(modifiers)` | Precompile and cache the shaders for meshes and streaming inputs that use this ordered list; returns a promise. See [Preparing and caching](SplatModifiers.md#preparing-and-caching) |
+| `getCachedShaderModifiers()` | Return a copy of each ordered modifier list currently cached by this renderer |
+| `releaseShaderModifiers(modifiers)` | Remove a modifier list from the cache. Its shaders are freed once nothing uses it |
 | `clearSplats()` | Clear the Splats from the display without removing models from the scene |
 | `dispose()` | Release this renderer's resources |
-| `stochasticActive` | Read-only. Whether stochastic rendering is currently being drawn; it changes shortly after you set `stochastic` |
-| `stochasticSample` | Noise pattern index, `0` by default. Set `autoAdvanceStochasticSample = false` to control it yourself |
-| `synchronousSort` | Read-only. `true` when Splats are always sorted before they are drawn, as on native WebGPU |
 
 Custom settings on `splatRenderer.material` are preserved when switching between sorted and stochastic rendering.
 
@@ -91,6 +100,8 @@ Errors during automatic updates are logged to the console, once per message, and
 ## WebXR and multiple views
 
 WebXR needs no extra setup: render with your application camera as usual. A Splat model on either eye's layers is visible in both eyes.
+
+On native WebGPU, stereo shader preparation starts when the XR session begins. Splats appear in both eyes once their shaders are ready. The renderer reuses them on later sessions.
 
 For several views outside WebXR, render each one with its own camera. `ArrayCamera` is supported only in WebXR: elsewhere `update()` throws, and automatic draws skip the Splats and log an error. If each view needs its own sort order, give each camera its own Splat renderer on a separate layer.
 

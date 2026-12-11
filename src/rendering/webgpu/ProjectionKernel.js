@@ -9,6 +9,7 @@ const WORKGROUP_SIZE = 256;
 export function createProjectionKernel({
   uniforms,
   eyeCount,
+  modifierProgram,
   keys,
   seeds,
   sortValues,
@@ -16,7 +17,12 @@ export function createProjectionKernel({
   cache,
 }) {
   const u = (name, type) => uniformBinding(uniforms, name, type);
-  const generate = createGenerateProgram({ uniforms });
+  const generate = createGenerateProgram({
+    uniforms,
+    modifierProgram,
+    language: "wgsl",
+  });
+  const base = u("targetBase", "uint");
   const focalAdjustment = u("focalAdjustment", "float");
   // Eye 0 reads the unsuffixed uniforms; later eyes append their index.
   const eyes = Array.from({ length: eyeCount }, (_, eye) =>
@@ -42,69 +48,67 @@ export function createProjectionKernel({
   const radial = u("sortRadial", "bool");
   const sortMode = u("sortMode", "uint");
   const front = sortMode.equal(N.uint(RADIX_SORT_MODE_IDS.front));
-  const stochastic = u("stochastic", "bool");
   const centerRange = u("clipXY", "float").abs().max(1).mul(1.000001);
+  const minAlpha = u("minAlpha", "float");
+  const maxStdDev = u("maxStdDev", "float");
   return N.Fn(() => {
     const index = N.uint(N.instanceIndex);
-    // Sorted draws key each Splat at its mapping index, not its atomic slot.
-    // The first radix pass compacts keys in mapping order, so equal keys
-    // keep source order every frame.
-    const sorted = stochastic.not().or(u("stochasticOrdering", "bool")).toVar();
-    const mappingIndex = u("targetBase", "uint").add(index).toVar();
-    // Cull by the frustum of every eye before a Splat is decoded and edited.
-    // Each eye projects the center again afterwards: keeping this result
-    // across the edits makes them slower.
-    const generated = generate.prepare(index, (center) =>
-      eyes
-        .map(({ project }) => project.projectCenter(center).visible)
-        .reduce((any, visible) => any.or(visible)),
-    );
-    const projected = eyes.map(({ project }) => {
-      const projection = project(generated, false);
-      const extent = projection.axis1.abs().add(projection.axis2.abs());
-      const ndc = projection.clipCenter.xy.div(projection.clipCenter.w);
-      // Reject only quads wholly outside the viewport; clipXY and every
-      // existing visual cutoff remain part of the shared projection math.
-      const onscreen = N.all(ndc.abs().lessThanEqual(extent.add(1)));
-      return { projection, ndc, visible: projection.valid.and(onscreen) };
-    });
-    // Shared culling keeps Splats any eye draws.
-    const visible = projected
-      .slice(1)
-      .reduce((any, eye) => any.or(eye.visible), projected[0].visible);
-    N.If(visible, () => {
-      const rgb = generated.resolveRgb().toVar();
-      // Compact survivors and their stable seeds into the same slots.
-      const slot = N.atomicAdd(counter.element(0), N.uint(1)).toVar();
-      projected.forEach(({ projection, ndc, visible: eyeVisible }, eye) => {
-        const cacheIndex = viewStride.mul(eye).add(slot);
-        const write = () => {
-          projection.rgba.rgb.assign(rgb);
-          cache.write(
-            cacheIndex,
-            projection,
-            ndc,
-            eyes[eye].pixelScale,
-            centerRange,
-          );
-        };
-        if (eyeCount > 1) {
-          N.If(eyeVisible, write).Else(() => {
-            cache.writeHidden(cacheIndex);
-          });
-        } else {
-          write();
-        }
+    const mappingIndex = base.add(index).toVar();
+    // Hidden ranges and deleted splats still occupy their mapping indices.
+    const sortKey = N.uint(INVALID_SORT_KEY).toVar();
+    generate(index, (splat) => {
+      const source = {
+        center: splat.center,
+        lnScales: splat.lnScales,
+        quaternion: splat.quaternion,
+        rgb: splat.rgba.rgb,
+        alphaShape: N.vec2(splat.rgba.a, splat.shapeAmount),
+      };
+      const projected = eyes.map(({ project }) => {
+        const projection = project(source);
+        const extent = projection.axis1.abs().add(projection.axis2.abs());
+        const ndc = projection.clipCenter.xy.div(projection.clipCenter.w);
+        // Reject only quads wholly outside the viewport; clipXY and every
+        // existing visual cutoff remain part of the shared projection math.
+        const onscreen = N.all(ndc.abs().lessThanEqual(extent.add(1)));
+        return { projection, ndc, visible: projection.valid.and(onscreen) };
       });
-      N.If(stochastic, () => {
-        seeds.element(slot).assign(generated.stochasticSeed);
-      });
-      // Sorted blending orders back to front by depth or distance;
-      // stochastic ordering uses front-to-back depth.
-      N.If(sorted, () => {
-        const center = generated.center.add(sortOffset);
+      // Shared culling keeps Splats any eye draws.
+      const visible = projected
+        .slice(1)
+        .reduce((any, eye) => any.or(eye.visible), projected[0].visible);
+      N.If(visible, () => {
+        // Compact survivors and their stable seeds into the same slots.
+        const slot = N.atomicAdd(counter.element(0), N.uint(1)).toVar();
+        projected.forEach(({ projection, ndc, visible: eyeVisible }, eye) => {
+          const cacheIndex = viewStride.mul(eye).add(slot);
+          const write = () => {
+            cache.write(
+              cacheIndex,
+              projection,
+              ndc,
+              eyes[eye].pixelScale,
+              centerRange,
+              minAlpha,
+              maxStdDev,
+            );
+          };
+          if (eyeCount > 1) {
+            N.If(eyeVisible, write).Else(() => {
+              cache.writeHidden(cacheIndex);
+            });
+          } else {
+            write();
+          }
+        });
+        N.If(front, () => {
+          seeds.element(slot).assign(splat.stochasticSeed);
+        });
+        // Sorted blending orders back to front by depth or distance;
+        // stochastic ordering uses front-to-back depth.
+        const center = source.center.add(sortOffset);
         const metric = N.float().toVar();
-        N.If(radial.and(front.not()), () => {
+        N.If(radial, () => {
           metric.assign(center.length());
         }).Else(() => {
           metric.assign(center.dot(direction));
@@ -139,19 +143,16 @@ export function createProjectionKernel({
             N.uint(0),
           ),
         );
-        keys.element(mappingIndex).assign(key.shiftRight(shift));
+        sortKey.assign(key.shiftRight(shift));
         sortValues.element(mappingIndex).assign(slot);
       });
-    }).Else(() => {
-      N.If(sorted, () => {
-        keys.element(mappingIndex).assign(N.uint(INVALID_SORT_KEY));
-      });
     });
+    keys.element(mappingIndex).assign(sortKey);
   })()
     .compute(1, [WORKGROUP_SIZE])
     .setName(
       eyeCount > 1
-        ? `Splat generate project compact ${eyeCount} eyes`
-        : "Splat generate project compact",
+        ? `Splat project compact ${eyeCount} eyes`
+        : "Splat project compact",
     );
 }

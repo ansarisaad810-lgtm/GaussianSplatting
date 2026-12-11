@@ -41,6 +41,22 @@ A mesh created with `editable: false` ignores edits. Edits also work on [streame
 
 Use a separate [SplatEditBlind](SplatEditBlind.md) group with `SplatEditBlindField` selections to edit by SOG v3 field values or ranges. `SplatEdit` accepts only `SplatEditSdf` selections; the two selection types cannot share an edit group.
 
+## Streaming inputs
+
+Pass `shaderModifiers` and `edits` to a streaming input. Every mesh loaded for that input receives the same modifiers and edit groups as its detail changes. To replace either list later without reloading, call `setShaderModifiers(modifiers)` or `setEdits(edits)` on the input's [StreamSource](StreamSource.md). Pass `[]` to clear a list. `getShaderModifiers()` and `getEdits()` return copies. A repeated item is used once.
+
+```js
+const id = streaming.addSource({
+  url: "/scene/lod-meta.json",
+  shaderModifiers: [modifier],
+  edits: [edit, blindEdit],
+});
+
+streaming.getSource(id).setShaderModifiers([]);
+```
+
+Keep an input's edits out of the scene. An edit anywhere in the scene outside a `SplatMesh`, including under `streaming.group`, applies to every editable mesh. Shapes are placed in world coordinates and do not follow the input's `transform`; move them yourself when you move the input.
+
 ## SplatEdit options
 
 | Option | Type | Default | Description |

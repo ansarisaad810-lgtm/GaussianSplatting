@@ -8,7 +8,7 @@ use gaussian_splat_lib::{
         encode_splat_scale, encode_splat_sh_rgb, get_splat_tex_size, repack_quat_spz,
     },
 };
-use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array};
+use js_sys::{Array, Object, Reflect, Uint32Array};
 use wasm_bindgen::JsValue;
 
 pub struct SplatsData {
@@ -17,11 +17,9 @@ pub struct SplatsData {
     sh_labels: Option<Uint32Array>,
     sh_degree: usize,
     blind: Vec<Uint32Array>,
-    pub max_splats: usize,
     pub num_splats: usize,
     pub max_sh_degree: usize,
     pub splat_arrays: [Uint32Array; 2],
-    pub sort_centers: Float32Array,
     pub sh_block0: Option<Uint32Array>,
     pub sh_block1: Option<Uint32Array>,
     pub sh_block2: Option<Uint32Array>,
@@ -43,14 +41,12 @@ impl SplatsData {
             sh_labels: None,
             sh_degree: 0,
             blind: Vec::new(),
-            max_splats: 0,
             num_splats: 0,
             max_sh_degree: 0,
             splat_arrays: [
                 Uint32Array::new_with_length(0),
                 Uint32Array::new_with_length(0),
             ],
-            sort_centers: Float32Array::new_with_length(0),
             sh_block0: None,
             sh_block1: None,
             sh_block2: None,
@@ -85,20 +81,8 @@ impl SplatsData {
         }
         Reflect::set(
             &object,
-            &JsValue::from_str("maxSplats"),
-            &JsValue::from(self.max_splats as u32),
-        )
-        .unwrap();
-        Reflect::set(
-            &object,
             &JsValue::from_str("numSplats"),
             &JsValue::from(self.num_splats as u32),
-        )
-        .unwrap();
-        Reflect::set(
-            &object,
-            &JsValue::from_str("maxShDegree"),
-            &JsValue::from(self.max_sh_degree as u32),
         )
         .unwrap();
         Reflect::set(
@@ -111,12 +95,6 @@ impl SplatsData {
             &object,
             &JsValue::from_str("splat1"),
             &JsValue::from(self.splat_arrays[1].clone()),
-        )
-        .unwrap();
-        Reflect::set(
-            &object,
-            &JsValue::from_str("sortCenters"),
-            &JsValue::from(self.sort_centers.clone()),
         )
         .unwrap();
         if let Some(sh_block0) = self.sh_block0.as_ref() {
@@ -214,35 +192,6 @@ impl SplatsData {
         self.buffer_dirty[index] = true;
     }
 
-    fn copy_sort_centers(&self, base: usize, count: usize, centers: &[f32]) {
-        self.sort_centers
-            .subarray((base * 3) as u32, ((base + count) * 3) as u32)
-            .copy_from(&centers[..count * 3]);
-    }
-
-    fn invalidate_zero_scale_sort_centers(
-        &self,
-        base: usize,
-        count: usize,
-        scales: &[f32],
-        logarithmic: bool,
-    ) {
-        let disabled_scale = if logarithmic { f32::NEG_INFINITY } else { 0.0 };
-        for index in 0..count {
-            let i3 = index * 3;
-            let disabled = scales[i3..i3 + 3]
-                .iter()
-                .all(|scale| *scale == disabled_scale);
-            if disabled {
-                let target = (base + index) * 3;
-                for component in 0..3 {
-                    self.sort_centers
-                        .set_index((target + component) as u32, f32::NAN);
-                }
-            }
-        }
-    }
-
     fn set_batch_impl(
         &mut self,
         base: usize,
@@ -275,7 +224,6 @@ impl SplatsData {
             && !scale.is_empty()
             && (PACKED_QUAT || !batch.quat.is_empty())
         {
-            self.copy_sort_centers(base, count, batch.center);
             self.prepare_buffer(base, count, 0, true);
             self.prepare_buffer(base, count, 1, true);
             for i in 0..count {
@@ -303,7 +251,6 @@ impl SplatsData {
                     encode_splat_quat(b, array::from_fn(|d| batch.quat[i4 + d]));
                 }
             }
-            self.invalidate_zero_scale_sort_centers(base, count, scale, ln_scale.is_some());
         } else {
             if !batch.center.is_empty() {
                 self.set_center(base, count, batch.center);
@@ -363,7 +310,6 @@ impl SplatReceiver for SplatsData {
             max_splats as u64 * 4 <= u32::MAX as u64,
             "packed output exceeds the typed-array length range"
         );
-        self.max_splats = max_splats;
         self.num_splats = init.num_splats;
         self.max_sh_degree = init.max_sh_degree.min(self.max_sh);
         self.sh_labels = init
@@ -372,7 +318,6 @@ impl SplatReceiver for SplatsData {
 
         self.splat_arrays[0] = Uint32Array::new_with_length((max_splats * 4) as u32);
         self.splat_arrays[1] = Uint32Array::new_with_length((max_splats * 4) as u32);
-        self.sort_centers = Float32Array::new_with_length((max_splats * 3) as u32);
 
         let sh_block = |degree| {
             (!init.indexed_sh && self.max_sh_degree >= degree)
@@ -414,7 +359,6 @@ impl SplatReceiver for SplatsData {
     }
 
     fn set_center(&mut self, base: usize, count: usize, center: &[f32]) {
-        self.copy_sort_centers(base, count, center);
         self.prepare_buffer(base, count, 0, false);
         for i in 0..count {
             let [i3, i4] = [i * 3, i * 4];
@@ -453,7 +397,6 @@ impl SplatReceiver for SplatsData {
                 array::from_fn(|d| scale[i3 + d]),
             );
         }
-        self.invalidate_zero_scale_sort_centers(base, count, scale, false);
     }
 
     fn set_ln_scale(&mut self, base: usize, count: usize, ln_scale: &[f32]) {
@@ -465,7 +408,6 @@ impl SplatReceiver for SplatsData {
                 array::from_fn(|d| ln_scale[i3 + d]),
             );
         }
-        self.invalidate_zero_scale_sort_centers(base, count, ln_scale, true);
     }
 
     fn set_quat(&mut self, base: usize, count: usize, quat: &[f32]) {
@@ -552,15 +494,6 @@ impl SplatReceiver for SplatsData {
             self.buffer_b[i4 + 1] =
                 (self.buffer_b[i4 + 1] & 0xffff) | (u32::from(scales[i3]) << 16);
             self.buffer_b[i4 + 2] = u32::from(scales[i3 + 1]) | (u32::from(scales[i3 + 2]) << 16);
-            if scales[i3..i3 + 3]
-                .iter()
-                .all(|&bits| bits == half::f16::NEG_INFINITY.to_bits())
-            {
-                for d in 0..3 {
-                    self.sort_centers
-                        .set_index(((base + i) * 3 + d) as u32, f32::NAN);
-                }
-            }
         }
     }
 
@@ -595,14 +528,6 @@ impl SplatReceiver for SplatsData {
                 QuantizedProperty::LnScale => {
                     words[1] = (words[1] & 0xffff) | (packed[0] << 16);
                     words[2] = packed[1] | (packed[2] << 16);
-                    if (0..3)
-                        .all(|d| lookup[d % lookup.len()].values[codes[d]] == f32::NEG_INFINITY)
-                    {
-                        for d in 0..3 {
-                            self.sort_centers
-                                .set_index(((base + i) * 3 + d) as u32, f32::NAN);
-                        }
-                    }
                 }
                 QuantizedProperty::Opacity => unreachable!(),
             }

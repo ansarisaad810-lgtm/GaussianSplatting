@@ -1,15 +1,4 @@
-import { decodeQuatSmallestThree32 } from "./quaternion.js";
-import {
-  E,
-  N,
-  decodeAlphaShape,
-  decodeCenter,
-  decodeLnScales,
-  decodeRgba,
-  quatQuat,
-  quatVec,
-  uniformBinding,
-} from "./shaderUtils.js";
+import { E, N, quatQuat, quatVec, uniformBinding } from "./shaderUtils.js";
 const scaleQuaternionToMatrix = N.Fn(([scale, quaternion]) => {
   const x = quaternion.x;
   const y = quaternion.y;
@@ -84,17 +73,22 @@ const wideSupportRadius = N.Fn(
 // the edge fade: the amount the fragment stage subtracts so the kernel,
 // rescaled about its peak, reaches minAlpha there instead. A Gaussian's fade
 // follows from its alpha alone; see the edgeFade uniform.
-const wideEdgeFade = N.Fn(([alpha, power, radiusSquared, minimumAlpha]) => {
-  const edgeKernel = N.float(1)
-    .sub(N.float(1).sub(radiusSquared.mul(-0.5).exp()).pow(power))
-    .toVar();
-  // A kernel still flat at its edge cannot fade; bound the slope instead.
-  return alpha
-    .mul(edgeKernel)
-    .sub(minimumAlpha)
-    .max(0)
-    .div(N.float(1).sub(edgeKernel).max(0.001));
-}).setLayout({
+// A wide kernel's support reaches this much further per unit of kernel shape
+// above one; kernel shapes span one to five.
+export const WIDE_SUPPORT_GROWTH = 0.7;
+export const wideEdgeFade = N.Fn(
+  ([alpha, power, radiusSquared, minimumAlpha]) => {
+    const edgeKernel = N.float(1)
+      .sub(N.float(1).sub(radiusSquared.mul(-0.5).exp()).pow(power))
+      .toVar();
+    // A kernel still flat at its edge cannot fade; bound the slope instead.
+    return alpha
+      .mul(edgeKernel)
+      .sub(minimumAlpha)
+      .max(0)
+      .div(N.float(1).sub(edgeKernel).max(0.001));
+  },
+).setLayout({
   name: "gslWideEdgeFade",
   type: "float",
   inputs: [
@@ -120,6 +114,7 @@ export function createProjectionProgram(uniforms, view) {
   const minAlpha = uniformBinding(uniforms, "minAlpha", "float");
   const preBlurAmount = uniformBinding(uniforms, "preBlurAmount", "float");
   const blurAmount = uniformBinding(uniforms, "blurAmount", "float");
+  const depthOfField = uniformBinding(uniforms, "depthOfField", "vec2");
   const clipXY = uniformBinding(uniforms, "clipXY", "float");
   const focalAdjustment = uniformBinding(uniforms, "focalAdjustment", "float");
   /** View and clip position of a center, and whether the frustum keeps it. */
@@ -145,10 +140,7 @@ export function createProjectionProgram(uniforms, view) {
     });
     return { viewCenter, clipCenter, visible };
   };
-  const project = (source, includeColor = true) => {
-    // This is a JS-time choice, not a shader branch. WebGL still reads its
-    // packed accumulator; native compute consumes transformed float32 values.
-    const packed = "first" in source;
+  return (source) => {
     const valid = N.bool(false).toVar();
     const projectedClipCenter = N.vec4(0, 0, 2, 1).toVar();
     const projectedViewDepth = N.float(0).toVar();
@@ -156,27 +148,20 @@ export function createProjectionProgram(uniforms, view) {
     const projectedAxis2 = N.vec2(0).toVar();
     const projectedRgba = N.vec4(0).toVar();
     const projectedSupportRadius = N.float(0).toVar();
-    const projectedSupportRadiusSquared = N.float(0).toVar();
     const projectedKernelPower = N.float(0).toVar();
-    const alphaShape = packed
-      ? decodeAlphaShape(source.first)
-      : N.vec2(source.rgba.a, source.shapeAmount).clamp(0, 1);
+    const alphaShape = source.alphaShape;
     const alpha = alphaShape.x.toVar();
-    const sourceValid = packed ? N.bool(true) : source.valid;
-    const sourceVisible = sourceValid
-      .and(alpha.greaterThanEqual(minAlpha))
+    const sourceVisible = alpha
+      .greaterThanEqual(minAlpha)
       .and(alpha.greaterThan(0));
     N.If(sourceVisible, () => {
       const {
         viewCenter,
         clipCenter,
         visible: centerVisible,
-      } = projectCenter(packed ? decodeCenter(source.first) : source.center);
+      } = projectCenter(source.center);
       N.If(centerVisible, () => {
-        const lnScales = packed
-          ? decodeLnScales(source.second)
-          : source.lnScales;
-        const scales = lnScales.exp().mul(renderToViewScale).toVar();
+        const scales = source.lnScales.exp().mul(renderToViewScale).toVar();
         N.If(N.all(scales.equal(N.vec3(0))).not(), () => {
           const kernelShape = alphaShape.y.min(1).mul(4).add(1);
           const kernelPower = N.float(0).toVar();
@@ -186,16 +171,10 @@ export function createProjectionProgram(uniforms, view) {
             );
           });
           const maximumSupportRadius = maxStdDev.add(
-            kernelShape.sub(1).max(0).mul(0.7),
+            kernelShape.sub(1).max(0).mul(WIDE_SUPPORT_GROWTH),
           );
           const supportRadius = maximumSupportRadius.toVar();
-          const viewQuaternion = quatQuat(
-            renderToViewQuat,
-            // Keep the unit-quaternion constraint without packing the float32 path.
-            packed
-              ? decodeQuatSmallestThree32(source.second.w)
-              : source.quaternion.normalize(),
-          );
+          const viewQuaternion = quatQuat(renderToViewQuat, source.quaternion);
           const rotationScale = scaleQuaternionToMatrix(scales, viewQuaternion);
           const scaledRenderSize = renderSize.mul(focalAdjustment).toVar();
           const focal = scaledRenderSize
@@ -233,14 +212,25 @@ export function createProjectionProgram(uniforms, view) {
           const d = p1.dot(p1).add(preBlurAmount).toVar();
           const detOrig = a.mul(d).sub(b.mul(b)).toVar();
           const det = detOrig.toVar();
-          N.If(blurAmount.equal(0), () => {
+          const defocus = depthOfField.y
+            .greaterThan(0)
+            .and(isOrthographic.not());
+          N.If(blurAmount.equal(0).and(defocus.not()), () => {
             // No opacity compensation is needed, but reject degenerate covariance.
             N.If(detOrig.greaterThan(0).not(), () => {
               alpha.assign(0);
             });
           }).Else(() => {
-            a.addAssign(blurAmount);
-            d.addAssign(blurAmount);
+            const variance = N.vec2(blurAmount).toVar();
+            N.If(defocus, () => {
+              const focus = depthOfField.x.mul(renderToViewScale);
+              const sigma = N.vec2(j0.x, j1.y).mul(
+                depthOfField.y.mul(viewCenter.z.add(focus)),
+              );
+              variance.addAssign(sigma.mul(sigma));
+            });
+            a.addAssign(variance.x);
+            d.addAssign(variance.y);
             det.assign(a.mul(d).sub(b.mul(b)));
             N.If(det.greaterThan(0), () => {
               alpha.mulAssign(detOrig.div(det).max(0).sqrt());
@@ -293,40 +283,6 @@ export function createProjectionProgram(uniforms, view) {
                     .greaterThanEqual(minProjectedRadius),
                 ),
               () => {
-                const supportRadiusSquared = supportRadius
-                  .mul(supportRadius)
-                  .toVar();
-                N.If(kernelPower.notEqual(0), () => {
-                  // A wide kernel carries its edge fade in the low half of
-                  // its squared radius. Round that radius down to its high
-                  // half first, with room for the fade, so the support never
-                  // grows. Only kernels that passed the size cutoff pay for
-                  // this.
-                  const highHalf = N.floatBitsToUint(
-                    supportRadiusSquared.mul(0.996),
-                  )
-                    .bitAnd(N.uint(0xffff0000))
-                    .toVar();
-                  const edgeFade = wideEdgeFade(
-                    alpha,
-                    kernelPower,
-                    N.uintBitsToFloat(highHalf),
-                    minAlpha,
-                  );
-                  supportRadiusSquared.assign(
-                    N.uintBitsToFloat(
-                      highHalf.bitOr(N.packHalf2x16(N.vec2(edgeFade, 0))),
-                    ),
-                  );
-                  supportRadius.assign(supportRadiusSquared.sqrt());
-                  supportScale.assign(
-                    N.select(
-                      maximumSupportRadius.greaterThan(0),
-                      supportRadius.div(maximumSupportRadius),
-                      0,
-                    ),
-                  );
-                });
                 // Only surviving splats need an oriented covariance basis.
                 const eigenVector1Unnorm = N.select(
                   halfDiagDiff.greaterThanEqual(0),
@@ -359,19 +315,8 @@ export function createProjectionProgram(uniforms, view) {
                   eigenVector2.mul(scale2).mul(2).div(scaledRenderSize),
                 );
                 // Keep source RGB here; the draw stage applies encodeLinear.
-                projectedRgba.assign(
-                  N.vec4(
-                    includeColor
-                      ? (packed
-                          ? decodeRgba(source.second, alpha).rgb
-                          : source.rgba.rgb
-                        ).max(0)
-                      : N.vec3(0),
-                    alpha,
-                  ),
-                );
+                projectedRgba.assign(N.vec4(source.rgb.max(0), alpha));
                 projectedSupportRadius.assign(supportRadius);
-                projectedSupportRadiusSquared.assign(supportRadiusSquared);
                 projectedKernelPower.assign(kernelPower);
                 valid.assign(true);
               },
@@ -388,9 +333,7 @@ export function createProjectionProgram(uniforms, view) {
       axis2: projectedAxis2,
       rgba: projectedRgba,
       supportRadius: projectedSupportRadius,
-      supportRadiusSquared: projectedSupportRadiusSquared,
       kernelPower: projectedKernelPower,
     };
   };
-  return Object.assign(project, { projectCenter });
 }

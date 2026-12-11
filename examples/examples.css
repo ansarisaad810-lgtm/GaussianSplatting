@@ -1,21 +1,19 @@
 @import "./theme.css";
-@import "./shared/cornerControls.css";
+@import "./shared/siteHeader.css";
 
 * {
   box-sizing: border-box;
 }
 
-body {
-  margin: 0;
-}
-
 .examples-layout {
   --rail: 40px;
+  grid-area: 2 / 1;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 8px;
-  height: 100dvh;
   padding: 8px;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .sidebar,
@@ -27,10 +25,12 @@ body {
 }
 
 .sidebar {
+  --inset: 8px;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
-  width: 282px;
-  background: var(--viewer-panel);
+  width: 260px;
+  background: var(--viewer-surface);
 }
 
 .sidebar header {
@@ -73,36 +73,82 @@ h1 {
   stroke-width: 1.7;
 }
 
-#example-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px;
+#example-search {
+  flex-shrink: 0;
+  appearance: none;
+  height: 26px;
+  margin: var(--inset);
+  padding: 0 8px;
+  border: 1px solid rgb(255 255 255 / 9%);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
 }
 
-.sidebar a {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: #c4c9d2;
+#example-search:focus {
+  border-color: rgb(255 255 255 / 32%);
+  outline: none;
+}
+
+#example-empty {
+  margin: 12px;
+  color: var(--viewer-muted);
   font-size: 13px;
-  text-decoration: none;
+}
+
+#example-list {
+  display: grid;
+  flex: 1;
+  grid-template-columns: min(100%, calc(100cqi - 2 * var(--inset)));
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 12px;
+  overflow-y: auto;
+  margin-right: 1px;
+  padding: 0 0 var(--inset) var(--inset);
+}
+
+#example-list::-webkit-scrollbar {
+  width: 3px;
+}
+
+#example-list::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: #4f5662;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  #example-list {
+    scrollbar-width: thin;
+    scrollbar-color: #4f5662 transparent;
+  }
 }
 
 #example-list a {
-  min-height: 41px;
-  padding: 4px 8px;
+  overflow: hidden;
   border-radius: 7px;
+  background: var(--viewer-raised);
+  color: #c4c9d2;
+  font-size: 13px;
   font-weight: 500;
+  text-decoration: none;
 }
 
 #example-list img {
-  width: 44px;
-  height: 33px;
-  border-radius: 5px;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
   object-fit: cover;
 }
 
-.sidebar a:hover,
+#example-list span {
+  display: block;
+  padding: 8px 12px;
+}
+
+#example-list a:hover,
 #sidebar-toggle:hover {
   background: var(--viewer-hover);
   color: #fff;
@@ -114,7 +160,7 @@ h1 {
   font-weight: 600;
 }
 
-#example-list a[aria-current="page"] img {
+.collapsed #example-list a[aria-current="page"] img {
   outline: 1px solid var(--viewer-accent);
   outline-offset: -1px;
 }
@@ -124,22 +170,11 @@ h1 {
   outline-offset: -2px;
 }
 
-.viewer-link {
-  min-height: 42px;
-  padding: 0 14px;
-  border-top: 1px solid var(--viewer-border);
-}
-
-.viewer-link svg {
-  width: 16px;
-  stroke-width: 1.6;
-}
-
 .collapsed .sidebar {
   width: var(--rail);
 }
 
-.collapsed header {
+.collapsed .sidebar header {
   min-height: 0;
   justify-content: center;
   padding: 8px 4px 5px;
@@ -147,24 +182,18 @@ h1 {
 }
 
 .collapsed h1,
-.collapsed .viewer-label,
+.collapsed #example-search,
 .collapsed #example-list img + span {
   display: none;
 }
 
-.collapsed .viewer-link {
-  min-height: 0;
-  justify-content: center;
-  padding: 8px 0;
-}
-
 .collapsed #example-list {
+  grid-template-columns: 1fr;
+  gap: 0;
   padding: 0 2px 3px;
 }
 
 .collapsed #example-list a {
-  min-height: 0;
-  justify-content: center;
   padding: 3px 2px;
   background: transparent;
 }
@@ -178,13 +207,18 @@ h1 {
 }
 
 .collapsed #example-list a:hover img {
-  background: var(--viewer-hover);
+  border-color: #686868;
 }
 
 .collapsed #example-list span {
   overflow: hidden;
+  padding: 0;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.collapsed #example-list img {
+  border-radius: 5px;
 }
 
 .collapsed #sidebar-toggle svg {
@@ -192,8 +226,6 @@ h1 {
 }
 
 #example-stage {
-  position: relative;
-  container-type: inline-size;
   min-width: 0;
 }
 
@@ -202,16 +234,6 @@ h1 {
   width: 100%;
   height: 100%;
   border: 0;
-}
-
-#example-source {
-  right: 12px;
-}
-
-@container (max-width: 420px) {
-  #example-source {
-    --corner-bottom: 3rem;
-  }
 }
 
 @media (max-width: 640px) {

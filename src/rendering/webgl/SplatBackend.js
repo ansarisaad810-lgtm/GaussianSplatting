@@ -1,16 +1,34 @@
-import { emptyOrdering } from "../uniforms.js";
+import { glslFragmentModifier } from "../fragmentModifiers.js";
 import { OrderingTexture } from "./OrderingTexture.js";
 import { createWebGLSplatMaterial } from "./SplatMaterial.js";
+import { getShaders } from "./shaders.js";
 import { uploadU32DataTextureRows } from "./textureUtils.js";
 /** WebGL materials and ordering-texture uploads. */
 export class WebGLSplatBackend {
-  constructor(renderer, uniforms, options) {
+  constructor(
+    renderer,
+    uniforms,
+    { fragmentModifiers, fragmentParameters, ...options },
+  ) {
     this.renderer = renderer;
     this.uniforms = uniforms;
     this.kind = "webgl";
     this.ordering = new OrderingTexture();
-    this.sortedMaterial = createWebGLSplatMaterial(uniforms, options, false);
-    this.stochasticMaterial = createWebGLSplatMaterial(uniforms, options, true);
+    const fragmentShader = glslFragmentModifier(
+      getShaders().splatFragment,
+      fragmentModifiers,
+      fragmentParameters,
+      uniforms,
+    );
+    const createMaterial = (stochastic) =>
+      createWebGLSplatMaterial(
+        renderer.capabilities,
+        uniforms,
+        { ...options, fragmentShader },
+        stochastic,
+      );
+    this.sortedMaterial = createMaterial(false);
+    this.stochasticMaterial = createMaterial(true);
     const extension = renderer
       .getContext()
       .getExtension("WEBGL_provoking_vertex");
@@ -38,11 +56,6 @@ export class WebGLSplatBackend {
         );
       },
     );
-  }
-  /** Unsorted draws read no ordering; the next sort allocates it again. */
-  releaseOrdering() {
-    this.ordering.dispose();
-    this.uniforms.ordering.value = emptyOrdering;
   }
   dispose() {
     this.ordering.dispose();

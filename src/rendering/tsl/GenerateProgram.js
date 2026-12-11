@@ -1,11 +1,9 @@
 import { SPLAT_TEX_WIDTH, SPLAT_TEX_WIDTH_BITS } from "../../data/defines.js";
-import { EDIT_BLIND } from "../../scene/SplatEdit.js";
+import { EDIT_BLIND, EDIT_TEXEL } from "../../scene/SplatEdit.js";
 import { BLIND_ACTIVE } from "../../scene/SplatEditBlindField.js";
+import { nodeModifiers } from "../SplatModifier.js";
 import { createBlindSelection } from "./BlindSelection.js";
-import {
-  decodeQuatSmallestThree32,
-  encodeQuatSmallestThree32,
-} from "./quaternion.js";
+import { decodeQuatSmallestThree32 } from "./quaternion.js";
 import {
   E,
   N,
@@ -283,7 +281,12 @@ const evaluateSH4 = N.Fn(([previous, first, second, direction]) => {
     { name: "direction", type: "vec3" },
   ],
 });
-export function createGenerateProgram({ uniforms }) {
+export function createGenerateProgram({
+  uniforms,
+  modifierProgram,
+  language = "glsl",
+}) {
+  const modify = nodeModifiers(modifierProgram, language, uniforms);
   const sampleBlind = createBlindSelection(uniforms);
   const bindUniform = (name, type) => uniformBinding(uniforms, name, type);
   const bindTexture = (name) => textureBinding(uniforms, name, true);
@@ -297,12 +300,11 @@ export function createGenerateProgram({ uniforms }) {
   const sourcePackedGroups = bindUniform("sourcePackedGroups", "bool");
   const sourceBlocks = bindTexture("sourceBlocks");
   const sourceOpacities = bindTexture("sourceOpacities");
-  const sourceIndexed = bindUniform("sourceIndexed", "bool");
+  const sourceIndexMode = bindUniform("sourceIndexMode", "uint");
   const sourceIndices = bindTexture("sourceIndices");
   const numSh = bindUniform("numSh", "int");
   const shPaletteStride = bindUniform("shPaletteStride", "uint");
   const shPaletteLayout = bindUniform("shPaletteLayout", "uvec4");
-  const shLabelsTexture = bindTexture("shLabelsTexture");
   const shBlock0Texture = bindTexture("shBlock0Texture");
   const shBlock1Texture = bindTexture("shBlock1Texture");
   const shBlock2Texture = bindTexture("shBlock2Texture");
@@ -315,19 +317,17 @@ export function createGenerateProgram({ uniforms }) {
   const objectQuaternion = bindUniform("objectQuaternion", "vec4");
   const objectReflected = bindUniform("objectReflected", "bool");
   const recolor = bindUniform("recolor", "vec4");
-  const numSdfs = bindUniform("numSdfs", "int");
   const numEdits = bindUniform("numEdits", "int");
-  const sdfTexture = bindTexture("sdfTexture");
   const editTexture = bindTexture("editTexture");
-  const loadSdf = (column, index) =>
-    load2D(sdfTexture, N.ivec2(N.int(column), index));
+  const loadEdit = (column, index) =>
+    load2D(editTexture, N.ivec2(N.int(column), index));
   const sampleBlindField = (index, sourceIndex) => {
-    const data0 = loadSdf(0, index).toVar();
+    const data0 = loadEdit(0, index).toVar();
     const flags = data0.w;
     const distance = N.float(0).toVar();
     const active = flags.bitAnd(BLIND_ACTIVE).notEqual(N.uint(0)).toVar();
     N.If(active, () => {
-      const bounds = loadSdf(2, index).toVar();
+      const bounds = loadEdit(2, index).toVar();
       const selection = sampleBlind(sourceIndex, data0.xyz, flags, bounds);
       active.assign(selection.active);
       distance.assign(selection.distance);
@@ -338,17 +338,17 @@ export function createGenerateProgram({ uniforms }) {
     return { flags, distance, active };
   };
   const sampleSdf = (index, position) => {
-    const data0 = loadSdf(0, index).toVar();
+    const data0 = loadEdit(0, index).toVar();
     const flags = data0.w;
     const sdfType = flags.bitAnd(0xff).toVar();
-    const data5 = loadSdf(5, index).toVar();
+    const data5 = loadEdit(5, index).toVar();
     const distanceScale = N.uintBitsToFloat(data5.w).toVar();
     const active = distanceScale.notEqual(0).toVar();
     const distance = N.float(0).toVar();
     N.If(active, () => {
-      const data1 = loadSdf(1, index).toVar();
-      const data2 = loadSdf(2, index).toVar();
-      const sizes = N.uintBitsToFloat(loadSdf(3, index)).toVar();
+      const data1 = loadEdit(1, index).toVar();
+      const data2 = loadEdit(2, index).toVar();
+      const sizes = N.uintBitsToFloat(loadEdit(3, index)).toVar();
       const basis = N.mat3(
         N.uintBitsToFloat(data1.xyz),
         N.uintBitsToFloat(data2.xyz),
@@ -393,28 +393,22 @@ export function createGenerateProgram({ uniforms }) {
     const factor = N.float(0).toVar();
 
     const evaluateSelections = (sample, spatial) => {
-      N.If(
-        selectionCount.equal(1).and(selectionFirst.lessThan(numSdfs)),
-        () => {
-          const { flags, distance, active } = sample(selectionFirst);
-          N.If(active, () => {
-            factor.assign(
-              sdfEditAmount(
-                N.select(invert, distance.negate(), distance),
-                invSoftEdge,
-              ),
-            );
-            N.If(factor.greaterThan(0), () => {
-              rgba.assign(N.uintBitsToFloat(loadSdf(4, selectionFirst)));
-              mask.assign(sdfRgbaMask(flags));
-            });
+      N.If(selectionCount.equal(1), () => {
+        const { flags, distance, active } = sample(selectionFirst);
+        N.If(active, () => {
+          factor.assign(
+            sdfEditAmount(
+              N.select(invert, distance.negate(), distance),
+              invSoftEdge,
+            ),
+          );
+          N.If(factor.greaterThan(0), () => {
+            rgba.assign(N.uintBitsToFloat(loadEdit(4, selectionFirst)));
+            mask.assign(sdfRgbaMask(flags));
           });
-        },
-      ).Else(() => {
-        const selectionLast = selectionFirst
-          .add(selectionCount)
-          .min(numSdfs)
-          .toVar();
+        });
+      }).Else(() => {
+        const selectionLast = selectionFirst.add(selectionCount).toVar();
         const distance = N.float(SDF_DISTANCE_LIMIT).toVar();
         const weightSum = N.float(0).toVar();
         const evaluateUnion = () => {
@@ -432,7 +426,7 @@ export function createGenerateProgram({ uniforms }) {
               ).toVar();
               N.If(weight.greaterThan(0), () => {
                 rgba.addAssign(
-                  weight.mul(N.uintBitsToFloat(loadSdf(4, index))),
+                  weight.mul(N.uintBitsToFloat(loadEdit(4, index))),
                 );
                 mask.addAssign(weight.mul(sdfRgbaMask(flags)));
                 weightSum.addAssign(weight);
@@ -464,7 +458,7 @@ export function createGenerateProgram({ uniforms }) {
                 const weight = N.select(dominant, 1, relativeWeight).toVar();
                 N.If(weight.notEqual(0), () => {
                   const rgbaValue = N.uintBitsToFloat(
-                    loadSdf(4, index),
+                    loadEdit(4, index),
                   ).toVar();
                   const valueMask = sdfRgbaMask(flags).toVar();
                   maxExponent.assign(N.select(dominant, exponent, maxExponent));
@@ -572,7 +566,8 @@ export function createGenerateProgram({ uniforms }) {
       });
       const shCoord = coord.toVar();
       N.If(shPaletteStride.greaterThan(0), () => {
-        const label = loadArray(shLabelsTexture, coord).x.toVar();
+        // Palette models bind labels to block 1, which they do not use.
+        const label = loadArray(shBlock1Texture, coord).x.toVar();
         shCoord.assign(
           N.ivec3(
             N.int(label.bitAnd(shPaletteLayout.x).shiftLeft(2)),
@@ -589,25 +584,34 @@ export function createGenerateProgram({ uniforms }) {
       rgb.addAssign(evaluateSH(shCoord, sourceViewDirection));
     });
   };
-  // `isVisible` keeps camera-relative centers that need decoding and editing.
-  const generateValues = (index, deferredColor, isVisible) => {
-    const valid = N.bool(false).toVar();
-    const center = N.vec3(0).toVar();
-    const lnScales = N.vec3(0).toVar();
-    const quaternion = N.vec4(0, 0, 0, 1).toVar();
-    const rgba = N.vec4(0).toVar();
-    const shapeAmount = N.float(0).toVar();
+  const readSourceIndex = (index) => {
+    const sourceIndex = N.uint(index).toVar();
+    const readIndex = (word) =>
+      loadArray(sourceIndices, splatTexCoord(word.shiftRight(2))).element(
+        word.bitAnd(3),
+      );
+    N.If(sourceIndexMode.equal(2), () => {
+      const block = loadArray(
+        sourceIndices,
+        splatTexCoord(index.shiftRight(6)),
+      ).xy.toVar();
+      const lane = N.uint(index).bitAnd(63);
+      N.If(block.y.equal(0), () => {
+        sourceIndex.assign(block.x.add(lane));
+      }).Else(() => {
+        sourceIndex.assign(readIndex(block.y.add(lane)));
+      });
+    }).ElseIf(sourceIndexMode.equal(1), () => {
+      sourceIndex.assign(readIndex(index));
+    });
+    return sourceIndex;
+  };
+
+  return (index, emit) => {
     const stochasticSeed = N.uint(0).toVar();
 
     N.If(index.lessThan(targetCount), () => {
-      const sourceIndex = N.uint(index).toVar();
-      N.If(sourceIndexed, () => {
-        const indices = loadArray(
-          sourceIndices,
-          splatTexCoord(index.shiftRight(2)),
-        );
-        sourceIndex.assign(indices.element(index.bitAnd(3)));
-      });
+      const sourceIndex = readSourceIndex(index);
       // Use the source record, not its position in the visible-index list.
       stochasticSeed.assign(sourceIndex.bitXor(stochasticSeedBase));
       const coord = N.ivec3(
@@ -618,221 +622,132 @@ export function createGenerateProgram({ uniforms }) {
         N.int(sourceIndex.shiftRight(sourceLayerBits)),
       ).toVar();
       const sourceA = loadArray(sourceSplats, coord).toVar();
-      // SDF transforms are rebased to the mesh origin; center is camera-relative.
-      const position = objectBasis.mul(decodeCenter(sourceA)).toVar();
-      center.assign(position.add(objectOffset));
-
-      N.If(isVisible ? isVisible(center) : N.bool(true), () => {
-        const blockOpacity = N.float(1).toVar();
-        N.If(sourceBlockBits.lessThan(N.uint(32)), () => {
-          const groupIndex = sourceIndex.shiftRight(sourceBlockBits);
-          const packing = N.select(sourcePackedGroups, N.uint(4), N.uint(0));
-          const blockMask = sourceLayerMask.shiftRight(
-            sourceBlockBits.add(packing),
-          );
-          const block = groupIndex.shiftRight(packing);
-          const group = loadArray(
-            sourceBlocks,
-            N.ivec3(
-              N.int(block.bitAnd(blockMask.min(N.uint(SPLAT_TEX_WIDTH - 1)))),
-              N.int(block.bitAnd(blockMask).shiftRight(SPLAT_TEX_WIDTH_BITS)),
-              N.int(sourceIndex.shiftRight(sourceLayerBits)),
-            ),
-          ).r.toVar();
-          N.If(sourcePackedGroups, () => {
-            group.assign(
-              group.shiftRight(groupIndex.bitAnd(15).mul(2)).bitAnd(3),
-            );
-          });
-          blockOpacity.assign(
-            N.uintBitsToFloat(
-              loadArray(sourceOpacities, splatTexCoord(group)).r,
-            ),
+      const blockOpacity = N.float(1).toVar();
+      N.If(sourceBlockBits.lessThan(N.uint(32)), () => {
+        const groupIndex = sourceIndex.shiftRight(sourceBlockBits);
+        const packing = N.select(sourcePackedGroups, N.uint(4), N.uint(0));
+        const blockMask = sourceLayerMask.shiftRight(
+          sourceBlockBits.add(packing),
+        );
+        const block = groupIndex.shiftRight(packing);
+        const group = loadArray(
+          sourceBlocks,
+          N.ivec3(
+            N.int(block.bitAnd(blockMask.min(N.uint(SPLAT_TEX_WIDTH - 1)))),
+            N.int(block.bitAnd(blockMask).shiftRight(SPLAT_TEX_WIDTH_BITS)),
+            N.int(sourceIndex.shiftRight(sourceLayerBits)),
+          ),
+        ).r.toVar();
+        N.If(sourcePackedGroups, () => {
+          group.assign(
+            group.shiftRight(groupIndex.bitAnd(15).mul(2)).bitAnd(3),
           );
         });
-        N.If(blockOpacity.greaterThan(0), () => {
-          const sourceB = loadArray(sourceSplats2, coord).toVar();
-          // Deleted scales are three packed -infinity half floats. Inspect their
-          // bits before unpacking so the shader never has to compare infinities.
-          const isDeleted = sourceB.y
-            .shiftRight(16)
-            .equal(N.uint(0xfc00))
-            .and(sourceB.z.equal(N.uint(0xfc00fc00)));
-          N.If(isDeleted.not(), () => {
-            const alphaShape = decodeAlphaShape(sourceA);
-            valid.assign(true);
-            lnScales.assign(decodeLnScales(sourceB).add(objectLnScale));
-            const sourceQuaternion = decodeQuatSmallestThree32(
-              sourceB.w,
-            ).toVar();
-            N.If(objectReflected, () => {
-              sourceQuaternion.yz.negateAssign();
-            });
-            quaternion.assign(quatQuat(objectQuaternion, sourceQuaternion));
-            rgba.assign(decodeRgba(sourceB, alphaShape.x));
-            shapeAmount.assign(alphaShape.y);
-            if (deferredColor) {
-              deferredColor.coord.assign(coord);
-              deferredColor.center.assign(position);
-            } else {
-              addShColor(rgba.rgb, coord, position);
-            }
-            const semanticOpacityDecoded = N.bool(false).toVar();
-            N.Loop(
-              { start: N.int(0), end: numEdits, type: "int", condition: "<" },
-              ({ i: editIndex }) => {
-                const edit = load2D(
-                  editTexture,
-                  N.ivec2(N.int(0), editIndex),
-                ).toVar();
-                const blendMode = edit.x.bitAnd(0xff);
-                const {
-                  rgba: sdfRgba,
-                  mask: sdfMask,
-                  factor,
-                } = evaluateEdit(edit, sourceIndex, position);
-                const editOpacity = factor
-                  .greaterThan(0)
-                  .and(sdfMask.a.greaterThan(0));
-                N.If(editOpacity.and(semanticOpacityDecoded.not()), () => {
-                  rgba.a.assign(
-                    decodeSemanticOpacity(rgba.a.clamp(0, 1), shapeAmount),
-                  );
-                  semanticOpacityDecoded.assign(true);
-                });
-                // Alpha keeps the original per-edit operations. Native rendering
-                // composes RGB edits so SH can wait for the final visibility test.
-                const input = deferredColor ? rgba.a : rgba;
-                const value = deferredColor ? sdfRgba.a : sdfRgba;
-                const mask = deferredColor ? sdfMask.a : sdfMask;
-                const one = deferredColor ? N.float(1) : N.vec4(1);
-                const target = input.toVar();
-                N.If(blendMode.equal(N.uint(0)), () => {
-                  target.assign(input.mul(one.add(value).sub(mask)));
-                  if (deferredColor) {
-                    const scale = N.vec3(1)
-                      .add(sdfRgba.rgb.sub(sdfMask.rgb).mul(factor))
-                      .toVar();
-                    deferredColor.scale.mulAssign(scale);
-                    deferredColor.offset.mulAssign(scale);
-                  }
-                })
-                  .ElseIf(blendMode.equal(N.uint(1)), () => {
-                    target.assign(input.mul(one.sub(mask)).add(value));
-                    if (deferredColor) {
-                      const scale = N.vec3(1)
-                        .sub(sdfMask.rgb.mul(factor))
-                        .toVar();
-                      deferredColor.scale.mulAssign(scale);
-                      deferredColor.offset.assign(
-                        deferredColor.offset
-                          .mul(scale)
-                          .add(sdfRgba.rgb.mul(factor)),
-                      );
-                    }
-                  })
-                  .ElseIf(blendMode.equal(N.uint(2)), () => {
-                    target.assign(input.add(value));
-                    if (deferredColor)
-                      deferredColor.offset.addAssign(sdfRgba.rgb.mul(factor));
-                  });
-                input.assign(N.mix(input, target, factor));
-              },
-            );
-            if (!deferredColor) rgba.rgb.mulAssign(recolor.rgb);
-            const opacityScale = recolor.a.mul(blockOpacity);
-            N.If(
-              semanticOpacityDecoded
-                .not()
-                .and(opacityScale.greaterThanEqual(1)),
-              () => {
-                rgba.a.assign(rgba.a.clamp(0, 1));
-              },
-            ).Else(() => {
-              N.If(semanticOpacityDecoded.not(), () => {
+        blockOpacity.assign(
+          N.uintBitsToFloat(loadArray(sourceOpacities, splatTexCoord(group)).r),
+        );
+      });
+      N.If(blockOpacity.greaterThan(0), () => {
+        const sourceB = loadArray(sourceSplats2, coord).toVar();
+        // Deleted scales are three packed -infinity half floats. Inspect their
+        // bits before unpacking so the shader never has to compare infinities.
+        const isDeleted = sourceB.y
+          .shiftRight(16)
+          .equal(N.uint(0xfc00))
+          .and(sourceB.z.equal(N.uint(0xfc00fc00)));
+        N.If(isDeleted.not(), () => {
+          // SDF transforms are rebased to the mesh origin; center is camera-relative.
+          const position = objectBasis.mul(decodeCenter(sourceA)).toVar();
+          const center = position.add(objectOffset).toVar();
+          const alphaShape = decodeAlphaShape(sourceA);
+          const lnScales = decodeLnScales(sourceB).add(objectLnScale).toVar();
+          const sourceQuaternion = decodeQuatSmallestThree32(sourceB.w).toVar();
+          N.If(objectReflected, () => {
+            sourceQuaternion.yz.negateAssign();
+          });
+          const quaternion = quatQuat(
+            objectQuaternion,
+            sourceQuaternion,
+          ).toVar();
+          const rgba = decodeRgba(sourceB, alphaShape.x).toVar();
+          const shapeAmount = alphaShape.y.toVar();
+          addShColor(rgba.rgb, coord, position);
+          const semanticOpacityDecoded = N.bool(false).toVar();
+          N.Loop(
+            { start: N.int(0), end: numEdits, type: "int", condition: "<" },
+            ({ i: editIndex }) => {
+              const edit = loadEdit(EDIT_TEXEL, editIndex).toVar();
+              const blendMode = edit.x.bitAnd(0xff);
+              const {
+                rgba: sdfRgba,
+                mask: sdfMask,
+                factor,
+              } = evaluateEdit(edit, sourceIndex, position);
+              const editOpacity = factor
+                .greaterThan(0)
+                .and(sdfMask.a.greaterThan(0));
+              N.If(editOpacity.and(semanticOpacityDecoded.not()), () => {
                 rgba.a.assign(
                   decodeSemanticOpacity(rgba.a.clamp(0, 1), shapeAmount),
                 );
+                semanticOpacityDecoded.assign(true);
               });
-              const semanticOpacity = rgba.a.mul(opacityScale);
-              N.If(semanticOpacity.lessThanEqual(1), () => {
-                rgba.a.assign(semanticOpacity.clamp(0, 1));
-                shapeAmount.assign(0);
-              }).Else(() => {
-                rgba.a.assign(1);
-                shapeAmount.assign(encodeWideSemanticOpacity(semanticOpacity));
-              });
+              const target = rgba.toVar();
+              N.If(blendMode.equal(N.uint(0)), () => {
+                target.assign(rgba.mul(N.vec4(1).add(sdfRgba).sub(sdfMask)));
+              })
+                .ElseIf(blendMode.equal(N.uint(1)), () => {
+                  target.assign(rgba.mul(N.vec4(1).sub(sdfMask)).add(sdfRgba));
+                })
+                .ElseIf(blendMode.equal(N.uint(2)), () => {
+                  target.assign(rgba.add(sdfRgba));
+                });
+              rgba.assign(N.mix(rgba, target, factor));
+            },
+          );
+          rgba.rgb.mulAssign(recolor.rgb);
+          const opacityScale = recolor.a.mul(blockOpacity);
+          N.If(
+            semanticOpacityDecoded.not().and(opacityScale.greaterThanEqual(1)),
+            () => {
+              rgba.a.assign(rgba.a.clamp(0, 1));
+            },
+          ).Else(() => {
+            N.If(semanticOpacityDecoded.not(), () => {
+              rgba.a.assign(
+                decodeSemanticOpacity(rgba.a.clamp(0, 1), shapeAmount),
+              );
             });
+            const semanticOpacity = rgba.a.mul(opacityScale).toVar();
+            N.If(semanticOpacity.lessThanEqual(1), () => {
+              rgba.a.assign(semanticOpacity.clamp(0, 1));
+              shapeAmount.assign(0);
+            }).Else(() => {
+              rgba.a.assign(1);
+              shapeAmount.assign(encodeWideSemanticOpacity(semanticOpacity));
+            });
+          });
+          if (modify) {
+            modify(
+              { center, lnScales, quaternion, rgba, shapeAmount },
+              stochasticSeed,
+              sourceIndex,
+            );
+            rgba.a.assign(rgba.a.clamp(0, 1));
+            quaternion.assign(quaternion.normalize());
+          }
+          emit({
+            center,
+            lnScales,
+            quaternion,
+            rgba,
+            shapeAmount,
+            stochasticSeed,
           });
         });
       });
     });
 
-    return {
-      valid,
-      center,
-      lnScales,
-      quaternion,
-      rgba,
-      shapeAmount,
-      stochasticSeed,
-    };
+    return stochasticSeed;
   };
-  const packAccumulator = (generated) => {
-    const accumulatorA = N.uvec4(0).toVar();
-    const accumulatorB = N.uvec4(0).toVar();
-    N.If(generated.valid, () => {
-      accumulatorA.assign(
-        N.uvec4(
-          N.floatBitsToUint(generated.center),
-          N.packHalf2x16(
-            N.vec2(generated.rgba.a, generated.shapeAmount).clamp(0, 1),
-          ),
-        ),
-      );
-      accumulatorB.assign(
-        N.uvec4(
-          N.packHalf2x16(generated.rgba.rg),
-          N.packHalf2x16(N.vec2(generated.rgba.b, generated.lnScales.x)),
-          N.packHalf2x16(generated.lnScales.yz),
-          encodeQuatSmallestThree32(generated.quaternion),
-        ),
-      );
-    });
-    return {
-      accumulatorA,
-      accumulatorB,
-      stochasticSeed: generated.stochasticSeed,
-    };
-  };
-  const generateAccumulator = (index) => packAccumulator(generateValues(index));
-  // SDFs update alpha and compose RGB scale/offset in one traversal. Apply the
-  // composed color transform after visibility and SH. Composition preserves
-  // the affine edit semantics, but can change float32 rounding between edits.
-  const prepare = (index, isVisible) => {
-    const color = {
-      coord: N.ivec3(0).toVar(),
-      center: N.vec3(0).toVar(),
-      scale: N.vec3(1).toVar(),
-      offset: N.vec3(0).toVar(),
-    };
-    const generated = generateValues(index, color, isVisible);
-    return {
-      ...generated,
-      // Call in the branch that passes projection and screen-footprint culling.
-      resolveRgb: () => {
-        const rgb = generated.rgba.rgb.toVar();
-        addShColor(rgb, color.coord, color.center);
-        rgb.assign(rgb.mul(color.scale).add(color.offset));
-        rgb.mulAssign(recolor.rgb);
-        // Preserve the accumulator's half-float color quantization before
-        // the nonnegative clamp and vertex color conversion.
-        return N.vec3(
-          N.unpackHalf2x16(N.packHalf2x16(rgb.rg)),
-          N.unpackHalf2x16(N.packHalf2x16(N.vec2(rgb.b, 0))).x,
-        ).max(0);
-      },
-    };
-  };
-  return Object.assign(generateAccumulator, { prepare });
 }

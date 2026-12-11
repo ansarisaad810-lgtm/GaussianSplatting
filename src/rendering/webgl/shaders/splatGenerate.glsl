@@ -18,13 +18,12 @@ uniform uint sourceBlockBits;
 uniform bool sourcePackedGroups;
 uniform usampler2DArray sourceBlocks;
 uniform usampler2DArray sourceOpacities;
-uniform bool sourceIndexed;
+uniform uint sourceIndexMode;
 uniform usampler2DArray sourceIndices;
 
 uniform int numSh;
 uniform uint shPaletteStride;
 uniform uvec4 shPaletteLayout;
-uniform usampler2DArray shLabelsTexture;
 uniform usampler2DArray shBlock0Texture;
 uniform usampler2DArray shBlock1Texture;
 uniform usampler2DArray shBlock2Texture;
@@ -44,13 +43,11 @@ uniform uint blindStride;
 uniform uint blindLayerBits;
 uniform uint blindLayerMask;
 
-uniform int numSdfs;
 uniform int numEdits;
-uniform usampler2D sdfTexture;
 uniform usampler2D editTexture;
 
 layout(location = 0) out uvec4 target;
-layout(location = 1) out uvec4 target2;
+layout(location = 1) out uvec2 target2;
 #if GSL_STOCHASTIC_SEEDS
 layout(location = 2) out uint targetSeed;
 #endif
@@ -61,6 +58,8 @@ const float SDF_DISTANCE_LIMIT = 1e20;
 
 // Edit group flags; see SplatEdit.js.
 const uint EDIT_BLIND = 0x200u;
+// Texels 0-5 of each editTexture row hold a selection, texel 6 an edit; see SplatEdit.js.
+const int EDIT_TEXEL = 6;
 
 // Blind selection record flags; see SplatEditBlindField.js.
 const uint BLIND_ACTIVE = 0x200u;
@@ -258,25 +257,25 @@ vec4 sdfRgbaMask(uint flags) {
 }
 
 bool sampleBlindSelection(int index, uint sourceIndex, out float distance, out uint flags) {
-    uvec4 data0 = texelFetch(sdfTexture, ivec2(0, index), 0);
+    uvec4 data0 = texelFetch(editTexture, ivec2(0, index), 0);
     flags = data0.w;
     if ((flags & BLIND_ACTIVE) == 0u) return false;
-    uvec4 bounds = texelFetch(sdfTexture, ivec2(2, index), 0);
+    uvec4 bounds = texelFetch(editTexture, ivec2(2, index), 0);
     if (!sampleBlindDistance(sourceIndex, data0.xyz, flags, bounds, distance)) return false;
     if ((flags & 0x100u) != 0u) distance = -distance;
     return true;
 }
 
 bool sampleSdfDistance(int index, vec3 position, out float distance, out uint flags) {
-    uvec4 data0 = texelFetch(sdfTexture, ivec2(0, index), 0);
+    uvec4 data0 = texelFetch(editTexture, ivec2(0, index), 0);
     flags = data0.w;
     uint type = flags & 0xffu;
-    uvec4 data5 = texelFetch(sdfTexture, ivec2(5, index), 0);
+    uvec4 data5 = texelFetch(editTexture, ivec2(5, index), 0);
     float distanceScale = uintBitsToFloat(data5.w);
     if (distanceScale == 0.0) return false;
-    vec4 sizes = uintBitsToFloat(texelFetch(sdfTexture, ivec2(3, index), 0));
-    uvec4 data1 = texelFetch(sdfTexture, ivec2(1, index), 0);
-    uvec4 data2 = texelFetch(sdfTexture, ivec2(2, index), 0);
+    vec4 sizes = uintBitsToFloat(texelFetch(editTexture, ivec2(3, index), 0));
+    uvec4 data1 = texelFetch(editTexture, ivec2(1, index), 0);
+    uvec4 data2 = texelFetch(editTexture, ivec2(2, index), 0);
     mat3 basis = mat3(uintBitsToFloat(data1.xyz), uintBitsToFloat(data2.xyz), uintBitsToFloat(data5.xyz));
     vec3 center = uintBitsToFloat(data0.xyz);
     distance = sdfDistance(type, basis * position + center, sizes) * distanceScale;
@@ -303,19 +302,18 @@ float evaluateBlind(
     resultRgbaMask = vec4(0.0);
 
     if (fieldCount == 1) {
-        if (fieldFirst >= numSdfs) return 0.0;
         float distance;
         uint flags;
         if (!sampleBlindSelection(fieldFirst, sourceIndex, distance, flags)) return 0.0;
         float amount = sdfEditAmount(invert ? -distance : distance, invSoftEdge);
         if (amount > 0.0) {
-            resultRgba = uintBitsToFloat(texelFetch(sdfTexture, ivec2(4, fieldFirst), 0));
+            resultRgba = uintBitsToFloat(texelFetch(editTexture, ivec2(4, fieldFirst), 0));
             resultRgbaMask = sdfRgbaMask(flags);
         }
         return amount;
     }
 
-    int fieldLast = min(fieldFirst + fieldCount, numSdfs);
+    int fieldLast = fieldFirst + fieldCount;
     float distance = SDF_DISTANCE_LIMIT;
     float weightSum = 0.0;
     for (int index = fieldFirst; index < fieldLast; ++index) {
@@ -325,7 +323,7 @@ float evaluateBlind(
         distance = min(distance, valueDistance);
         float weight = invert ? 1.0 : sdfEditAmount(valueDistance, invSoftEdge);
         if (weight > 0.0) {
-            resultRgba += weight * uintBitsToFloat(texelFetch(sdfTexture, ivec2(4, index), 0));
+            resultRgba += weight * uintBitsToFloat(texelFetch(editTexture, ivec2(4, index), 0));
             resultRgbaMask += weight * sdfRgbaMask(flags);
             weightSum += weight;
         }
@@ -349,19 +347,18 @@ float evaluateSdfs(
     resultRgbaMask = vec4(0.0);
 
     if (sdfCount == 1) {
-        if (sdfFirst >= numSdfs) return 0.0;
         float distance;
         uint flags;
         if (!sampleSdfDistance(sdfFirst, position, distance, flags)) return 0.0;
         float amount = sdfEditAmount(invert ? -distance : distance, invSoftEdge);
         if (amount > 0.0) {
-            resultRgba = uintBitsToFloat(texelFetch(sdfTexture, ivec2(4, sdfFirst), 0));
+            resultRgba = uintBitsToFloat(texelFetch(editTexture, ivec2(4, sdfFirst), 0));
             resultRgbaMask = sdfRgbaMask(flags);
         }
         return amount;
     }
 
-    int sdfLast = min(sdfFirst + sdfCount, numSdfs);
+    int sdfLast = sdfFirst + sdfCount;
     float distance = SDF_DISTANCE_LIMIT;
     float weightSum = 0.0;
     if (invSmoothAmount == 0.0) {
@@ -373,7 +370,7 @@ float evaluateSdfs(
             // Parent inversion uses the edge of the combined region below.
             float weight = invert ? 1.0 : sdfEditAmount(valueDistance, invSoftEdge);
             if (weight > 0.0) {
-                resultRgba += weight * uintBitsToFloat(texelFetch(sdfTexture, ivec2(4, index), 0));
+                resultRgba += weight * uintBitsToFloat(texelFetch(editTexture, ivec2(4, index), 0));
                 resultRgbaMask += weight * sdfRgbaMask(flags);
                 weightSum += weight;
             }
@@ -390,7 +387,7 @@ float evaluateSdfs(
             float rescale = dominant ? relativeWeight : 1.0;
             float weight = dominant ? 1.0 : relativeWeight;
             if (weight != 0.0) {
-                vec4 value = uintBitsToFloat(texelFetch(sdfTexture, ivec2(4, index), 0));
+                vec4 value = uintBitsToFloat(texelFetch(editTexture, ivec2(4, index), 0));
                 vec4 valueMask = sdfRgbaMask(flags);
                 maxExponent = dominant ? exponent : maxExponent;
                 weightSum = weightSum * rescale + weight;
@@ -413,7 +410,7 @@ bool applySdfEdits(
 ) {
     bool semanticOpacityDecoded = false;
     for (int editIndex = 0; editIndex < numEdits; ++editIndex) {
-        uvec4 edit = texelFetch(editTexture, ivec2(0, editIndex), 0);
+        uvec4 edit = texelFetch(editTexture, ivec2(EDIT_TEXEL, editIndex), 0);
         uint blendMode = edit.x & 0xffu;
         bool invert = (edit.x & 0x100u) != 0u;
         int selectionFirst = int(edit.y & 0xffffu);
@@ -458,12 +455,20 @@ bool applySdfEdits(
     return semanticOpacityDecoded;
 }
 
-void produceSplat(int index) {
-    uint sourceIndex = uint(index);
-    if (sourceIndexed) {
-        uvec4 indices = texelFetch(sourceIndices, splatTexCoord(index >> 2), 0);
-        sourceIndex = indices[index & 3];
+uint readSourceIndex(uint index) {
+    if (sourceIndexMode == 0u) return index;
+    if (sourceIndexMode == 2u) {
+        uvec2 block = texelFetch(sourceIndices, splatTexCoord(int(index >> 6u)), 0).xy;
+        uint lane = index & 63u;
+        if (block.y == 0u) return block.x + lane;
+        index = block.y + lane;
     }
+    return texelFetch(sourceIndices, splatTexCoord(int(index >> 2u)), 0)[index & 3u];
+}
+
+#define GSL_MODIFIER_HOOK
+void produceSplat(int index) {
+    uint sourceIndex = readSourceIndex(uint(index));
     #if GSL_STOCHASTIC_SEEDS
     targetSeed = sourceIndex ^ stochasticSeedBase;
     #endif
@@ -499,7 +504,7 @@ void produceSplat(int index) {
     vec4 rgba = decodeSplatRgba(sourceSplat2, alphaShapeAmount.x);
     float shapeAmount = alphaShapeAmount.y;
 
-    // Match PlayCanvas' work-buffer transform. Centers retain the complete
+    // Apply the mesh transform. Centers retain the complete
     // affine transform, while Gaussian shape is approximated by composing the
     // model rotation and its positive per-axis scale with each splat.
     center = objectBasis * center;
@@ -510,7 +515,8 @@ void produceSplat(int index) {
         if (objectReflected) sourceViewDirection.x = -sourceViewDirection.x;
         ivec3 shCoord = coord;
         if (shPaletteStride > 0u) {
-            uint label = texelFetch(shLabelsTexture, coord, 0).r;
+            // Palette models bind labels to block 1, which they do not use.
+            uint label = texelFetch(shBlock1Texture, coord, 0).r;
             shCoord = ivec3(
                 (label & shPaletteLayout.x) << 2u,
                 ((label & shPaletteLayout.z) >> shPaletteLayout.y) * shPaletteStride,
@@ -556,7 +562,19 @@ void produceSplat(int index) {
         }
     }
 
-    encodeWorkSplat(
+#ifdef GSL_MODIFIER
+    mat4 modified = GSL_APPLY(vec4(center, shapeAmount), exp(lnScales), quaternion, rgba, sourceIndex ^ stochasticSeedBase, sourceIndex);
+    center = modified[0].xyz;
+    shapeAmount = modified[0].w;
+    vec3 scale = modified[1].xyz;
+    bvec3 positive = greaterThan(scale, vec3(0.0));
+    vec3 safeScale = mix(vec3(1.0), scale, positive);
+    lnScales = mix(vec3(uintBitsToFloat(0xff800000u)), log(safeScale), positive);
+    quaternion = modified[2];
+    rgba = modified[3];
+#endif
+
+    encodeMeshSplat(
         target,
         target2,
         center,
@@ -574,7 +592,7 @@ void main() {
     int index = targetIndex - targetBase;
 
     target = uvec4(0u);
-    target2 = uvec4(0u);
+    target2 = uvec2(0u);
     #if GSL_STOCHASTIC_SEEDS
     targetSeed = 0u;
     #endif

@@ -1,3 +1,15 @@
+export type { StreamSource } from "./loaders/stream/StreamSource.js";
+export type { ChunkStreamSource } from "./loaders/stream/chunk-stream/ChunkStreamSource.js";
+export type { RadStreamSource } from "./loaders/stream/rad-stream/RadStreamSource.js";
+export type { SplatParameterValue } from "./rendering/SplatParameters.js";
+export {
+  SplatFragmentModifier,
+  type SplatFragmentModifierOptions,
+  type SplatFragmentModifierUniforms,
+  SplatModifier,
+  type SplatModifierOptions,
+  type SplatModifierUniforms,
+} from "./rendering/SplatModifier.js";
 export {
   Lcc2StreamScheduler,
   type Lcc2StreamSchedulerOptions,
@@ -47,7 +59,12 @@ export {
 } from "./loaders/stream/sog-stream/SogStreamScheduler.js";
 export type { SogStreamSourceOptions } from "./loaders/stream/sog-stream/SogStreamScheduler.js";
 export type { SplatWorker } from "./runtime/SplatWorker.js";
+export type { ForEachSplatOptions, SplatSample } from "./data/unpack.js";
 export { Splats, type SplatsOptions } from "./data/Splats.js";
+export {
+  ProceduralSplats,
+  type ProceduralSplatData,
+} from "./data/ProceduralSplats.js";
 export {
   postDecode,
   type SplatPostDecodeProgram,
@@ -57,8 +74,6 @@ export {
   SplatEditRgbaBlendMode,
   SplatEditSdf,
   SplatEditSdfType,
-  SplatEdits,
-  type SplatEditGroup,
   type SplatEditOptions,
   type SplatEditSdfColor,
   type SplatEditSdfOptions,

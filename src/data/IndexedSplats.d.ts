@@ -9,8 +9,19 @@ import type {
 } from "./defines.js";
 import type { PendingUploads } from "./pendingUploads.js";
 import type { ShPalette } from "./shPalette.js";
-import type { decodeSplat } from "./unpack.js";
+import type { SortRange } from "./sortBlock.js";
+import type {
+  ForEachSplatOptions,
+  SplatSample,
+  decodeSplat,
+} from "./unpack.js";
 
+export type IndexRange = SortRange & {
+  fileStart: number;
+  storageOrder: Uint32Array;
+  inputToStorage: Uint32Array;
+  bounds: Float32Array;
+};
 type IndexedSplatsOptions =
   | {
       capacity: number;
@@ -36,13 +47,16 @@ type DecodedSplat = ReturnType<typeof decodeSplat> & {
 type DecodedSplatWithSh = DecodedSplat & {
   sh: THREE.Color[];
 };
-/** Fixed packed storage with one visible-index contract for rendering and CPU reads.
+/** Fixed packed storage with file-indexed reads over the current selection.
  * Fades affect display only: records returned to picking retain their source opacity. */
 export declare abstract class IndexedSplats extends Splats {
   readonly layerSize: number;
   readonly indexedSh: boolean;
   readonly numSh: 0 | 1 | 2 | 3 | 4;
   protected readonly opacities: SplatOpacityTable;
+  protected indexMode: 1 | 2;
+  protected getSourceIndex(index: number): number;
+  private getFileIndexFromSlot;
   protected sourceIndices: Uint32Array<ArrayBuffer>;
   private sourceArrays;
   private sourceCenters;
@@ -53,76 +67,75 @@ export declare abstract class IndexedSplats extends Splats {
   private disposed;
   /** Owner's pending-upload queue; written layers wait there for the renderer. */
   uploadQueue?: PendingUploads;
-  protected readonly spatialChunks: Map<
-    number,
-    { count: number; bounds: Float32Array }
-  >;
-  private spatialBoundsBytes;
-  private storage?;
+  protected readonly chunks: Map<number, IndexRange>;
+  private fileRanges;
+  protected storageRanges: IndexRange[];
+  private lastRange?;
+  /** Accepts ranges in ascending storage order. */
+  protected setIndexRanges(ranges: IndexRange[]): void;
+  protected storage?: IndexedSplats;
   constructor(options: IndexedSplatsOptions);
   /** Create one packed texture from its array, which may come from a worker. */
   allocateTexture(array: Uint32Array): THREE.DataArrayTexture;
   protected assertLive(): void;
-  initialize(options?: SplatsOptions): Promise<Splats>;
+  initialize(options?: SplatsOptions): Promise<this>;
   /** Range-based sources can materialize their visible map lazily. */
   protected ensureIndices(): void;
-  /** Reserve index storage and mark it for upload; fill the first count entries synchronously. */
-  protected prepareIndices(
+  /** Reserve packed index words and mark the texture for upload. */
+  protected prepareIndexWords(
     count: number,
     maxCapacity?: number,
   ): Uint32Array<ArrayBuffer>;
   /** Copies packed records. Input buffers remain caller-owned for both formats. */
   protected writeRecords(
     start: number,
+    fileStart: number,
     data: ReorderedSplatResult,
     allocation: number,
-    numSh?: number,
   ): void;
   /** Remaining dirty layers; successful uploads clear them in the renderer. */
   get pendingUploadBytes(): number;
   /** Additional upload bytes for layers in [firstLayer, lastLayer). */
   getUploadBytes(firstLayer: number, lastLayer: number): number;
-  /** Upload written layers now, including storage not yet in the scene. */
+  /** Allocate empty pool textures and upload written layers before drawing. */
   uploadPending(renderer: GaussianSplatCompatibleRenderer): void;
-  private getStorageIndex;
-  private checkVisibleRange;
+  protected getStorageIndex(index: number): number | undefined;
   getNumSh(): 0 | 1 | 2 | 3 | 4;
   /** Estimated GPU storage for packed records, render indices and opacity tables. */
-  get textureByteLength(): number;
+  getTextureByteLength(): number;
   getByteLength(): number;
-  private center;
-  copySortCenters(
-    target: Float32Array,
-    targetStart: number,
-    count: number,
-  ): void;
-  protected releaseSpatialBounds(start: number): void;
-  copySplatRecords(
+  protected releaseChunk(start: number): void;
+  protected copySplatRecords(
     firstTarget: Uint32Array,
     secondTarget: Uint32Array,
     sourceStart: number,
     count: number,
   ): void;
-  getSplat(index: number): DecodedSplatWithSh;
+  getSplat(index: number): DecodedSplatWithSh | undefined;
   getSplat(
     index: number,
     includeSh: true | undefined,
     includeBlind?: boolean,
-  ): DecodedSplatWithSh;
+  ): DecodedSplatWithSh | undefined;
   getSplat(
     index: number,
     includeSh: false,
     includeBlind?: boolean,
-  ): DecodedSplat;
+  ): DecodedSplat | undefined;
   getSplat(
     index: number,
     includeSh: boolean | undefined,
     includeBlind?: boolean,
-  ): DecodedSplat;
+  ): DecodedSplat | undefined;
   forEachCenter(
     callback: (index: number, x: number, y: number, z: number) => void,
   ): void;
-  forEachSplat(callback: Parameters<Splats["forEachSplat"]>[0]): void;
+  forEachSplatFrom<S extends SplatSample<ForEachSplatOptions>>(
+    callback: (splat: S) => void,
+    sample: S,
+    step: number,
+    start: number,
+  ): number;
   takeData(): SplatResult;
   setTextureUniforms(uniforms: Record<string, THREE.IUniform>): void;
   dispose(): void;

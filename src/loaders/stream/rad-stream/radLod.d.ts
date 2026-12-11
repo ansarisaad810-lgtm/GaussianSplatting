@@ -1,6 +1,6 @@
 export declare function radPageCosts(
   numSh: number,
-  indexedSh?: boolean,
+  indexedSh: boolean,
 ): {
   cpu: number;
   gpu: number;
@@ -25,11 +25,8 @@ export type RadLodChunk = {
 export type RadLodView = {
   /** Object-to-camera transform; doubles preserve large scene translations. */
   viewFromObject: number[];
-  /** Camera projection's X/Y rows (8 values), including zoom and view offsets. */
-  projectionRows: number[];
   /** Pixels per camera-space unit at depth 1, including projection zoom. */
   pixelScale: number;
-  orthographic: boolean;
 };
 export type RadLodRequest = {
   views: RadLodView[];
@@ -39,6 +36,7 @@ export type RadLodRequest = {
     /** Stored SH degree; inputs of one degree share pools. */
     numSh: number;
     transform: number[];
+    lodBehindPenalty: number;
     pageCpuBytes: number;
     pageGpuBytes: number;
   }[];
@@ -61,6 +59,10 @@ export type RadLodSelection = {
   wantedChunks: Uint32Array;
   /** Ancestor and selected pages, as source ID / local chunk pairs. */
   touchedChunks: Uint32Array;
+};
+export type RadChunkedCut = RadSourceCut & {
+  /** Pairs of local chunk index and exclusive end in the sorted selection (fade union when present). */
+  chunkEnds: Uint32Array;
 };
 /** Resolve validated LOD indices without assuming that chunks are 64K records. */
 export declare function radChunkIndex(

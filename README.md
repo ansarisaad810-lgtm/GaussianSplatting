@@ -34,6 +34,8 @@ High performance 3D Gaussian Splatting (3DGS) renderer for **Three.js** with **W
 | **Stochastic rendering** | Optional transparency mode, with an experimental neural denoiser to smooth it |
 | **Offscreen capture** | Render Splats to images, cube maps, and environment maps for reflections |
 | **SDF edits** | Recolor or hide parts of a model without moving Splats |
+| **Shader modifiers** | Move, resize, or recolor Splats as they are drawn, in GLSL, WGSL, or TSL |
+| **Procedural models** | Build a model from your own arrays or generate its attributes in a worker |
 | **Data and precision** | Load URLs, files, or bytes; place local models in large GIS/ECEF scenes |
 
 ## Installation
@@ -115,7 +117,7 @@ This mode produces visible noise. Smooth it with the [experimental neural denois
 
 Use `RadStreamScheduler` for RAD scenes with levels of detail (LOD), `SogStreamScheduler` for SOG `lod-meta.json` scenes, or `Lcc2StreamScheduler` for `.lcc2` scenes. All three load detail as the camera moves and work on WebGPU and WebGL2.
 
-All three schedulers start empty. Add inputs with `addSource()` and remove them by their stable source ID with `removeSource(id)`. The addition promise waits for metadata, not rendered data.
+All three schedulers start empty. Each call to `addSource()` immediately returns a stable ID. Use `await streaming.getSource(id).initialized` to wait for that input's metadata, or `removeSource(id)` to cancel or remove it.
 
 For RAD, replace the `SplatMesh` loading and animation loop in the quick start with:
 
@@ -129,7 +131,7 @@ const streaming = new RadStreamScheduler({
 scene.add(streaming.group);
 streaming.setCamera(camera);
 streaming.setResolutionFromRenderer(camera, renderer); // CSS pixels; again after resizing.
-const sourceId = await streaming.addSource({ url: "/assets/scene.rad" });
+const sourceId = streaming.addSource({ url: "/assets/scene.rad" });
 
 renderer.setAnimationLoop(() => {
   streaming.update();
@@ -144,7 +146,7 @@ await streaming.firstRenderable;
 // streaming.group.removeFromParent();
 ```
 
-For streamed SOG, create an empty scheduler and add each input with `addSource()`. Its promise waits for that input's metadata. Register the camera and update before rendering each frame; SOG detail follows distance, so it needs no resolution:
+For streamed SOG, create an empty scheduler and add each input with `addSource()`. Register the camera and update before rendering each frame; SOG detail follows distance, so it needs no resolution:
 
 ```js
 import { SogStreamScheduler } from "gaussian-splat-lite";
@@ -155,7 +157,7 @@ const streaming = new SogStreamScheduler({
 });
 scene.add(streaming.group);
 streaming.setCamera(camera);
-const sourceId = await streaming.addSource({
+const sourceId = streaming.addSource({
   url: "/assets/scene/lod-meta.json",
 });
 
@@ -177,7 +179,7 @@ import { Lcc2StreamScheduler } from "gaussian-splat-lite";
 const streaming = new Lcc2StreamScheduler({ splatBudget: 3_000_000 });
 scene.add(streaming.group);
 streaming.setCamera(camera);
-const sourceId = await streaming.addSource({ url: "/assets/scene/meta.lcc2" });
+const sourceId = streaming.addSource({ url: "/assets/scene/meta.lcc2" });
 ```
 
 Keep the index and its companion files together. See [LCC2 streaming](docs/Lcc2StreamScheduler.md) for options, multiple inputs, and supported scene data.
@@ -187,6 +189,7 @@ Keep the index and its companion files together. See [LCC2 streaming](docs/Lcc2S
 **Rendering**
 
 - [GaussianSplatRenderer](docs/GaussianSplatRenderer.md) — Rendering options, sorting, and on-demand rendering.
+- [Splat shader modifiers](docs/SplatModifiers.md) — Move, resize, rotate, or recolor Splats while rendering.
 - [Stochastic rendering](docs/StochasticRendering.md) — The optional transparency mode and how to smooth its noise.
 - [Neural denoising (Experimental)](docs/NeuralDenoiseNode.md) — Neural denoising on WebGPU and WebGL2, including per-eye WebXR rendering with `NeuralDenoiseXR`.
 - [SplatCapture](docs/SplatCapture.md) — Offscreen images, pixel readback, cube maps, and environment maps.
@@ -200,6 +203,7 @@ Keep the index and its companion files together. See [LCC2 streaming](docs/Lcc2S
 - [SplatEdit](docs/SplatEdit.md) — Recolor, fade, or hide parts of a model.
 - [SplatEditBlind](docs/SplatEditBlind.md) — Select SOG v3 Blind fields to recolor, fade, or hide Gaussians.
 - [Splats](docs/Splats.md) — Read a loaded model's data.
+- [ProceduralSplats](docs/ProceduralSplats.md) — Build a model from your own arrays.
 
 **RAD and SOG conversion**
 
@@ -211,6 +215,7 @@ Keep the index and its companion files together. See [LCC2 streaming](docs/Lcc2S
 - [RadStreamScheduler](docs/RadStreamScheduler.md) — Large RAD scenes with adaptive detail.
 - [SogStreamScheduler](docs/SogStreamScheduler.md) — Large SOG scenes with adaptive detail.
 - [Lcc2StreamScheduler](docs/Lcc2StreamScheduler.md) — LCC2 scenes with adaptive detail.
+- [StreamSource](docs/StreamSource.md) — Placement, effects, and Splat queries for one streaming input.
 
 ## Development
 

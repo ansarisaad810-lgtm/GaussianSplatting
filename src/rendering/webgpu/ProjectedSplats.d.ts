@@ -5,33 +5,40 @@ import type {
 } from "three/webgpu";
 import type { SplatAccumulator } from "../SplatAccumulator.js";
 import type { SplatGeometry } from "../SplatGeometry.js";
+import type { SplatModifierProgram } from "../SplatModifierPrograms.js";
 import type { ProjectedVertexData } from "../tsl/SplatMaterial.js";
 import type { Uniforms } from "../uniforms.js";
+import type { StereoProjection } from "./StereoProjection.js";
 /** Fixed compute graph. Source mappings and storage may change without rebuilding shaders. */
 export declare class ProjectedSplats {
   private readonly renderer;
   private readonly uniforms;
   readonly indirect: IndirectStorageBufferAttribute;
-  /** Common and sorting kernels plus the first mono and stereo slots are ready to draw. */
+  /** Common and sorting kernels and all plain mono projection slots are ready to draw. */
   readonly ready: Promise<void>;
   error: unknown;
   /**
    * Compact storage and refresh existing bindings without compiling or
    * stopping draws. Reads the Splat count once startup slots have compiled.
    */
-  shrinkResources(getCount: () => number): Promise<void>;
-  /** Requests a redraw when an XR session ends and eye storage can shrink. */
-  onViewsReleased?: () => void;
+  shrinkResources(getAccumulator: () => SplatAccumulator): Promise<void>;
+  readonly stereo: StereoProjection;
+  /** Requests a redraw after XR warmup or when eye storage can shrink. */
+  onViewsChanged?: () => void;
   private readonly limits;
   private readonly cache;
   private readonly visibleCount;
   private readonly keys;
   private readonly seeds;
   private readonly sorter;
-  private readonly slotSets;
+  private readonly slots;
+  private initialized;
+  compileModifierProgram(program: SplatModifierProgram): Promise<void>;
   private readonly nodes;
   private kernelWork;
   private shrinkViews;
+  private queueCompile;
+  private readonly onSessionStart;
   private readonly onSessionEnd;
   private readonly resetCount;
   private readonly finish;
@@ -46,17 +53,11 @@ export declare class ProjectedSplats {
   private projectedInputs;
   private pendingInputs;
   constructor(renderer: WebGPURenderer, uniforms: Uniforms);
-  private createSlot;
+  private createBindings;
   /** Projection uniforms of the precompiled eyes after the first. */
   private ensureEyeUniforms;
-  private createSlotSet;
-  /** Warm the remaining slots at startup, yielding between each compilation. */
-  private compileSlots;
-  /** The selected, precompiled mode for mono or WebXR stereo. */
-  private getSlots;
   private compact;
   vertexData(camera: THREE.Camera, stochastic: boolean): ProjectedVertexData;
-  private resizeBuffer;
   private resize;
   render(
     accumulator: SplatAccumulator,
@@ -69,11 +70,6 @@ export declare class ProjectedSplats {
   private setEye;
   /** Sort from the views' mean pose: the camera, or the WebXR head. */
   private setSortPose;
-  /**
-   * Generates, projects, compacts and sorts the meshes any view draws. Sorted
-   * modes also visit hidden meshes, which only mark their keys absent.
-   */
-  private dispatch;
   dispose(): void;
   private disposeResources;
 }

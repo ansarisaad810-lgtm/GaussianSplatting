@@ -3,7 +3,8 @@ import { NodeMaterial } from "three/webgpu";
 import { SPLATS_PER_INSTANCE } from "../SplatGeometry.js";
 import { registerStochasticSplatMaterial } from "../StochasticSplatMaterial.js";
 import { ORDERING_TEXTURE_WIDTH } from "../uniforms.js";
-import { createProjectionProgram } from "./ProjectionProgram.js";
+import { createProjectionProgram, wideEdgeFade } from "./ProjectionProgram.js";
+import { readAccumulator } from "./readAccumulator.js";
 import {
   N,
   load2D,
@@ -36,7 +37,13 @@ const stochasticHash = N.Fn(([seed]) => {
   type: "uint",
   inputs: [{ name: "seed", type: "uint" }],
 });
-function createSplatFragment(fragmentParams, stochasticNoise, coverage) {
+function createSplatFragment(
+  edgeFade,
+  minAlpha,
+  stochasticNoise,
+  coverage,
+  modify,
+) {
   // Per-Splat constants share one flat varying: RGB and kernel power as
   // halves, alpha and squared support radius as float32 bits. See
   // packSplatVarying and ProjectionCodec.
@@ -49,6 +56,9 @@ function createSplatFragment(fragmentParams, stochasticNoise, coverage) {
   const fragmentNode = N.Fn(() => {
     const z2 = vSplatUv.dot(vSplatUv);
     z2.greaterThan(N.uintBitsToFloat(vSplat.w)).discard();
+
+    // Keep this uniform read before the kernel branch for ANGLE on Metal.
+    const fadeParams = edgeFade.toVar("gslLocalEdgeFade");
     const blueKernelPower = N.unpackHalf2x16(vSplat.y);
     const kernelPower = blueKernelPower.y;
     const kernelAlpha = z2.mul(-0.5).exp().toVar();
@@ -64,10 +74,19 @@ function createSplatFragment(fragmentParams, stochasticNoise, coverage) {
       );
       fade.assign(N.unpackHalf2x16(vSplat.w).x);
     }).Else(() => {
-      fade.assign(peakAlpha.mul(fragmentParams.x).sub(fragmentParams.y).max(0));
+      fade.assign(peakAlpha.mul(fadeParams.x).sub(fadeParams.y).max(0));
     });
     const alpha = peakAlpha.add(fade).mul(kernelAlpha).sub(fade).toVar();
-    alpha.lessThan(fragmentParams.z).discard();
+    // Without a modifier, RGB is first used after the coverage tests.
+    let rgb = N.vec3(N.unpackHalf2x16(vSplat.x), blueKernelPower.x);
+    if (modify) {
+      // The modified alpha takes part in the cutoff and the coverage tests.
+      const color = N.vec4(rgb, alpha).toVar();
+      modify(color, vSplatUv, peakAlpha);
+      alpha.assign(color.a.clamp(0, 1));
+      rgb = color.rgb.max(0);
+    }
+    alpha.lessThanEqual(minAlpha).discard();
     if (stochasticNoise && vStochasticOffset) {
       // Stagger blocks per Splat, then vary their spatial offset quadratically.
       // The offset stays fixed over time, preserving each pixel's STBN sequence.
@@ -93,12 +112,7 @@ function createSplatFragment(fragmentParams, stochasticNoise, coverage) {
       if (coverage) coverage(alpha, randomValue);
       else randomValue.greaterThanEqual(alpha).discard();
     }
-    // Decode color only after the fragment survives coverage tests.
-    return N.vec4(
-      N.unpackHalf2x16(vSplat.x),
-      blueKernelPower.x,
-      stochasticNoise ? 1 : alpha,
-    );
+    return N.vec4(rgb, stochasticNoise ? 1 : alpha);
   })();
   return {
     vSplat,
@@ -162,21 +176,10 @@ export function createSplatNodeMaterial({
   depthTest,
   depthWrite,
   stochastic,
+  modify,
 }) {
-  // Pack edge fade and minAlpha into one vec4. ANGLE on Metal turns separate
-  // members of the uniform block, read per fragment, into markedly slower code.
-  const fragmentParamsValue = new THREE.Vector4();
-  const fragmentParams = N.uniform(fragmentParamsValue, "vec4").onObjectUpdate(
-    () => {
-      const edgeFade = uniforms.edgeFade.value;
-      return fragmentParamsValue.set(
-        edgeFade.x,
-        edgeFade.y,
-        uniforms.minAlpha.value,
-        0,
-      );
-    },
-  );
+  const edgeFade = uniformBinding(uniforms, "edgeFade", "vec2");
+  const minAlpha = uniformBinding(uniforms, "minAlpha", "float");
   const encodeLinear = uniformBinding(uniforms, "encodeLinear", "bool");
   const stochasticSample = stochastic
     ? uniformBinding(uniforms, "stochasticSample", "uint")
@@ -193,7 +196,7 @@ export function createSplatNodeMaterial({
     ? textureBinding(uniforms, "stochasticNoise", true)
     : null;
   const fragment = (coverage) =>
-    createSplatFragment(fragmentParams, stochasticNoise, coverage);
+    createSplatFragment(edgeFade, minAlpha, stochasticNoise, coverage, modify);
   const { vSplat, vSplatUv, vStochasticOffset, fragmentNode } = fragment();
   function buildVertex(builder) {
     const camera = builder.camera;
@@ -255,9 +258,6 @@ export function createSplatNodeMaterial({
         );
       }
     };
-    if (!accumulator || !orderingNode) {
-      throw new Error("Accumulator splat drawing requires an ordering texture");
-    }
     const view = splatViewUniforms(uniforms, camera);
     const project = createProjectionProgram(uniforms, view);
     const index = N.uint(N.instanceIndex)
@@ -266,34 +266,48 @@ export function createSplatNodeMaterial({
       .toVar();
     const splatIndex = N.uint(0xffffffff).toVar();
     // Every view, including both WebXR eyes, draws the one shared order.
-    const loadOrdered = () => {
+    N.If(index.lessThan(uniformBinding(uniforms, "splatCount", "uint")), () => {
       const texel = index.shiftRight(2);
       const coord = N.ivec2(
         texel.mod(ORDERING_TEXTURE_WIDTH),
         texel.div(N.uint(ORDERING_TEXTURE_WIDTH)),
       );
       splatIndex.assign(load2D(orderingNode, coord).element(index.bitAnd(3)));
-    };
-    N.If(index.lessThan(uniformBinding(uniforms, "splatCount", "uint")), () => {
-      if (!stochastic) {
-        loadOrdered();
-        return;
-      }
-      // Unsorted stochastic draws use source indices directly.
-      splatIndex.assign(index);
-      N.If(uniformBinding(uniforms, "stochasticOrdering", "bool"), loadOrdered);
     });
     N.If(splatIndex.notEqual(N.uint(0xffffffff)), () => {
       const texCoord = splatTexCoord(splatIndex);
-      const first = loadArray(accumulator.splats, texCoord);
-      const projected = project({
-        first,
-        second: loadArray(accumulator.splats2, texCoord),
-      });
+      const source = readAccumulator(accumulator, texCoord);
+      const projected = project(source);
       N.If(projected.valid, () => {
         const ndcOffset = projected.axis1
           .mul(N.positionGeometry.x)
-          .add(projected.axis2.mul(N.positionGeometry.y));
+          .add(projected.axis2.mul(N.positionGeometry.y))
+          .toVar();
+        const radius = projected.supportRadius.toVar();
+        const radiusSquared = radius.mul(radius).toVar();
+        N.If(projected.kernelPower.notEqual(0), () => {
+          // Leave room below the original radius for the half-float fade.
+          const high = N.floatBitsToUint(radiusSquared.mul(0.996))
+            .bitAnd(N.uint(0xffff0000))
+            .toVar();
+          const fade = wideEdgeFade(
+            projected.rgba.a,
+            projected.kernelPower,
+            N.uintBitsToFloat(high),
+            minAlpha,
+          );
+          radiusSquared.assign(
+            N.uintBitsToFloat(high.bitOr(N.packHalf2x16(N.vec2(fade, 0)))),
+          );
+          radius.assign(radiusSquared.sqrt());
+          ndcOffset.mulAssign(
+            N.select(
+              projected.supportRadius.greaterThan(0),
+              radius.div(projected.supportRadius),
+              0,
+            ),
+          );
+        });
         const ndcCenter = projected.clipCenter.xyz.div(projected.clipCenter.w);
         assignVertexData({
           clipPosition: N.vec4(
@@ -301,12 +315,12 @@ export function createSplatNodeMaterial({
             projected.clipCenter.zw,
           ),
           rgba: projected.rgba,
-          splatUv: N.positionGeometry.xy.mul(projected.supportRadius),
+          splatUv: N.positionGeometry.xy.mul(radius),
           // Fetch stable coverage seeds only after all projection cutoffs.
           stochasticSeed: accumulator.seeds
             ? loadArray(accumulator.seeds, texCoord).r
             : undefined,
-          supportRadiusSquared: projected.supportRadiusSquared,
+          supportRadiusSquared: radiusSquared,
           kernelPower: projected.kernelPower,
           viewportOrigin: view.viewportOrigin,
         });

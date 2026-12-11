@@ -1,24 +1,18 @@
 import * as THREE from "three";
 import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { SPLAT_TEX_HEIGHT, SPLAT_TEX_WIDTH } from "../../data/defines.js";
+import { glslModifiers } from "../SplatModifier.js";
 import { isWebGPURenderer } from "../rendererUtils.js";
 import { makeGenerateUniforms } from "../uniforms.js";
 import { getShaders } from "./shaders.js";
 import splatGenerate from "./shaders/splatGenerate.glsl";
 import { IDENT_VERTEX_SHADER } from "./textureUtils.js";
-// Generate materials without and with the stochastic seed output.
+// Default generate programs, keyed by their output attachments.
 const webGLMaterials = [];
 let webGLUniforms = null;
-const fullScreenQuad = new FullScreenQuad(
-  new THREE.RawShaderMaterial({ visible: false }),
-);
-/** Sorted rendering needs no seed layer; stochastic draws read one per Splat. */
-export function createWebGLAccumulatorTarget(
-  width,
-  height,
-  depth,
-  stochasticSeeds,
-) {
+const fullScreenQuad = new FullScreenQuad(null);
+/** Stochastic rendering stores per-Splat seeds in a third, R32UI attachment. */
+export function createWebGLAccumulatorTarget(width, height, depth, needsSeeds) {
   const target = new THREE.WebGLArrayRenderTarget(width, height, depth, {
     depthBuffer: false,
     stencilBuffer: false,
@@ -29,9 +23,11 @@ export function createWebGLAccumulatorTarget(
     type: THREE.UnsignedIntType,
   });
   target.scissorTest = true;
+  // The 24-byte record: see encodeMeshSplat() in splatDefines.glsl.
   const second = target.texture.clone();
+  second.format = THREE.RGIntegerFormat;
   target.textures = [target.texture, second];
-  if (stochasticSeeds) {
+  if (needsSeeds) {
     const seeds = target.texture.clone();
     seeds.format = THREE.RedIntegerFormat;
     seeds.name = "SplatAccumulator.stochasticSeeds";
@@ -39,39 +35,40 @@ export function createWebGLAccumulatorTarget(
   }
   return target;
 }
-/** Whether an accumulator target stores stochastic sampling seeds. */
-export function hasStochasticSeeds(target) {
-  return target.textures.length > 2;
-}
-function getMaterial(stochasticSeeds) {
-  const index = Number(stochasticSeeds);
-  let material = webGLMaterials[index];
-  if (!material) {
+/** The generate material for one output format, from a modifier program if given. */
+export function getWebGLGenerateMaterial(needsSeeds, program) {
+  const index = Number(needsSeeds);
+  const create = () => {
     getShaders();
-    material = new THREE.RawShaderMaterial({
+    webGLUniforms ??= makeGenerateUniforms();
+    const uniforms = { ...webGLUniforms };
+    return new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: IDENT_VERTEX_SHADER,
-      fragmentShader: splatGenerate,
-      // Both variants share one uniform set.
-      uniforms: getWebGLGenerateUniforms(),
-      defines: { GSL_STOCHASTIC_SEEDS: index },
+      fragmentShader: glslModifiers(splatGenerate, program, uniforms),
+      // Built-in values are shared; modifier parameters belong to their binding.
+      uniforms,
+      defines: {
+        GSL_STOCHASTIC_SEEDS: index,
+      },
       depthTest: false,
       depthWrite: false,
     });
-    webGLMaterials[index] = material;
-  }
-  return material;
+  };
+  if (program) return program.resource(`classic-${index}`, create);
+  webGLMaterials[index] ??= create();
+  return webGLMaterials[index];
 }
-export function getWebGLGenerateUniforms() {
-  webGLUniforms ??= makeGenerateUniforms();
-  return webGLUniforms;
-}
-export function generateWebGLAccumulator(options) {
-  const material = getMaterial(hasStochasticSeeds(options.target));
+export function generateWebGLAccumulator(options, material) {
+  const previous = fullScreenQuad.material;
   fullScreenQuad.material = material;
-  renderAccumulatorLayers(options, material.uniforms, () =>
-    fullScreenQuad.render(options.renderer),
-  );
+  try {
+    renderAccumulatorLayers(options, material.uniforms, () =>
+      fullScreenQuad.render(options.renderer),
+    );
+  } finally {
+    fullScreenQuad.material = previous;
+  }
 }
 /** Draw row-aligned ranges into array layers with either WebGL renderer API. */
 export function renderAccumulatorLayers(

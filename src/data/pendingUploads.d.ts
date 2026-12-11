@@ -10,7 +10,10 @@ export declare const PENDING_UPLOADS: unique symbol;
 export declare const MAX_PENDING_UPLOAD_BYTES: number;
 /** Upload budget until the scheduler's dirty layers are submitted. */
 export declare class PendingUploads extends Set<IndexedSplats | ShPalette> {
-  constructor(group: THREE.Object3D);
+  keepSortCenters?: boolean;
+  private readonly maxBytes;
+  constructor(group: THREE.Object3D, maxBytes?: number);
+  discardSortCenters(): void;
   get byteLength(): number;
   canAdd(bytes: number): boolean;
 }

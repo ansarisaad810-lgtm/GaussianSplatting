@@ -1,7 +1,18 @@
 
 precision highp float;
 precision highp int;
+precision highp usampler2D;
 precision highp usampler2DArray;
+
+#define varying out
+uniform mat4 modelMatrix;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat3 normalMatrix;
+uniform vec3 cameraPosition;
+uniform bool isOrthographic;
+in vec3 position;
 
 #include <splatDefines>
 
@@ -32,7 +43,6 @@ uniform usampler2DArray splats;
 uniform usampler2DArray splats2;
 
 #if GSL_STOCHASTIC
-uniform bool stochasticOrdering;
 uniform uint stochasticSample;
 uniform vec2 viewportOrigin;
 uniform usampler2DArray stochasticSeeds;
@@ -87,30 +97,15 @@ void main() {
     uint index = uint(gl_InstanceID) * uint(SPLATS_PER_INSTANCE) + uint(position.z);
     if (index >= splatCount) return;
 
-    uint splatIndex;
-    #if GSL_STOCHASTIC
-    if (!stochasticOrdering) {
-        // Use source indices when stochastic ordering is disabled or not ready.
-        splatIndex = index;
-    } else
-    #endif
-    {
-        ivec2 orderingCoord = ivec2(int((index >> 2u) & 4095u), int(index >> 14u));
-        splatIndex = texelFetch(ordering, orderingCoord, 0)[index & 3u];
-    }
-    if (splatIndex == 0xffffffffu) {
-        // Special value reserved for "no splat"
-        return;
-    }
+    ivec2 orderingCoord = ivec2(int((index >> 2u) & 4095u), int(index >> 14u));
+    uint splatIndex = texelFetch(ordering, orderingCoord, 0)[index & 3u];
 
     ivec3 texCoord = splatTexCoord(int(splatIndex));
     uvec4 splat1 = texelFetch(splats, texCoord, 0);
-    vec2 alphaShapeAmount = decodeSplatAlphaShapeAmount(splat1);
+    vec2 alphaShapeAmount = decodeAccumulatorAlphaShape(splat1);
     float alpha = alphaShapeAmount.x;
-    if ((alpha == 0.0) || (alpha < minAlpha)) {
-        return;
-    }
-    vec3 center = decodeSplatCenter(splat1);
+    if (alpha <= 0.0 || alpha < minAlpha) return;
+    vec3 center = decodeAccumulatorCenter(splat1);
     // Compute the view space center of the splat
     vec3 viewCenter = renderToViewScale * quatVec(renderToViewQuat, center) + renderToViewPos;
 
@@ -135,20 +130,16 @@ void main() {
 
     // The second record is only needed by splats whose centers survive the
     // view-frustum checks above.
-    uvec4 splat2 = texelFetch(splats2, texCoord, 0);
-    vec3 scales = exp(decodeLnScales(splat2));
-    vec4 quaternion = decodeQuatSmallestThree32(splat2.w);
-    vec4 rgba = decodeSplatRgba(splat2, alpha);
+    uvec2 splat2 = texelFetch(splats2, texCoord, 0).xy;
+    vec3 scales = exp(decodeAccumulatorLnScales(splat1, splat2));
+    vec4 quaternion = decodeQuatSmallestThree32(splat1.z);
     if (all(equal(scales, vec3(0.0)))) {
         return;
     }
 
-    // Match the reference 3DGS rasterizer by clamping SH-evaluated RGB positive.
-    rgba.rgb = max(rgba.rgb, vec3(0.0));
-
     // Decode the shape amount independently from mesh/SDF opacity, which
     // remains in the main splat's alpha.
-    float kernelShape = 1.0 + 4.0 * min(alphaShapeAmount.y, 1.0);
+    float kernelShape = 1.0 + 4.0 * alphaShapeAmount.y;
     // Zero marks the ordinary Gaussian path; wider kernels reuse this power
     // for every covered fragment.
     float kernelPower = 0.0;
@@ -290,11 +281,12 @@ void main() {
     #endif
 
     // RGB is constant across the quad, so convert before rasterization.
+    vec3 rgb = max(decodeAccumulatorRgb(splat2), vec3(0.0));
     if (encodeLinear) {
-        rgba.rgb = srgbToLinear(rgba.rgb);
+        rgb = srgbToLinear(rgb);
     }
     // Match the TSL varying layout: half RGB/kernel power, float32 alpha/radius.
-    vec3 rgb = min(rgba.rgb, vec3(65504.0));
+    rgb = min(rgb, vec3(65504.0));
     vSplat = uvec4(
         packHalf2x16(rgb.rg),
         packHalf2x16(vec2(rgb.b, kernelPower)),

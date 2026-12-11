@@ -4,8 +4,12 @@ import {
   SPLAT_TEX_HEIGHT_BITS,
   SPLAT_TEX_WIDTH_BITS,
 } from "../data/defines.js";
-import { emptySplatTexture } from "../data/textureLayout.js";
-import { SplatEdits } from "../scene/SplatEdit.js";
+import {
+  emptySeedTexture,
+  emptySplatTexture,
+  emptySplatTexture2,
+} from "../data/textureLayout.js";
+import { SplatEditTexture } from "../scene/SplatEdit.js";
 import { createBlueNoiseTexture } from "./blueNoise.js";
 export const ORDERING_TEXTURE_WIDTH = 4096;
 export const SPLATS_PER_ORDERING_ROW = ORDERING_TEXTURE_WIDTH * 4;
@@ -19,7 +23,6 @@ export const emptyOrdering = new THREE.DataTexture(
 emptyOrdering.needsUpdate = true;
 export const DEFAULT_MIN_ALPHA = 0.5 / 255;
 export function makeSplatUniforms() {
-  const emptySplats = emptySplatTexture;
   const uniforms = {
     // Size of render viewport in pixels
     renderSize: { value: new THREE.Vector2() },
@@ -55,22 +58,23 @@ export function makeSplatUniforms() {
     encodeLinear: { value: false },
     // Exact draw count; the final instance may contain unused quads.
     splatCount: { value: 0 },
-    // Back-to-front sort ordering of splat indices
+    // Sorted splat indices
     ordering: { type: "t", value: emptyOrdering },
     // Gsplat collection to render
-    splats: { type: "t", value: emptySplats },
-    splats2: { type: "t", value: emptySplats },
-    stochasticSeeds: { type: "t", value: emptySplats },
+    splats: { type: "t", value: emptySplatTexture },
+    splats2: { type: "t", value: emptySplatTexture2 },
+    stochasticSeeds: { type: "t", value: emptySeedTexture },
     stochasticNoise: { value: createBlueNoiseTexture() },
     stochasticSample: { value: 0 },
     // Manual stochastic transparency
     stochastic: { value: false },
-    stochasticOrdering: { value: false },
   };
   return uniforms;
 }
 export function makeGenerateUniforms() {
   return {
+    modifierParameters: { value: null },
+    renderOrigin: { value: new THREE.Vector3() },
     targetLayer: { value: 0 },
     targetBase: { value: 0 },
     targetCount: { value: 0 },
@@ -88,13 +92,13 @@ export function makeGenerateUniforms() {
     sourcePackedGroups: { value: false },
     sourceBlocks: { value: emptySplatTexture },
     sourceOpacities: { value: emptySplatTexture },
-    sourceIndexed: { value: false },
+    // Sequential, explicit, or compact region indices.
+    sourceIndexMode: { value: 0 },
     sourceIndices: { value: emptySplatTexture },
     numSh: { value: 0 },
     shPaletteStride: { value: 0 },
     // Entry column mask/bits and layer mask/bits; tiles are four texels wide.
     shPaletteLayout: { value: new THREE.Vector4() },
-    shLabelsTexture: { value: emptySplatTexture },
     shBlock0Texture: { value: emptySplatTexture },
     shBlock1Texture: { value: emptySplatTexture },
     shBlock2Texture: { value: emptySplatTexture },
@@ -111,9 +115,7 @@ export function makeGenerateUniforms() {
     blindStride: { value: 0 },
     blindLayerBits: { value: 11 },
     blindLayerMask: { value: 2047 },
-    numSdfs: { value: 0 },
     numEdits: { value: 0 },
-    sdfTexture: { value: SplatEdits.emptyTexture },
-    editTexture: { value: SplatEdits.emptyTexture },
+    editTexture: { value: SplatEditTexture.emptyTexture },
   };
 }

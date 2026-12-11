@@ -37,6 +37,8 @@ export class SplatCapture {
       timer: splatRenderer.timer,
       autoUpdate: false,
       stochastic: false,
+      fragmentShaderModifiers: splatRenderer.fragmentShaderModifiers,
+      modifierParameters: splatRenderer.modifierParameters,
     });
     // The display renderer already runs each model's onFrame.
     this.captureRenderer.frameCallbacks = false;
@@ -141,16 +143,18 @@ export class SplatCapture {
     // Models and their edits are shared with the display, so every capture
     // checks them. Version checks reuse generated data and ordering while valid.
     await captureRenderer.update(request);
+    this.assertActive();
     // The display can update shared models while a WebGL sort is pending.
     // Appearance changes refresh the data without repeating that sort.
     if (
       captureRenderer.display.mapping.some(
-        ({ node, version }) => node.version !== version,
+        ({ node, version, source }) =>
+          node.version !== version || node.splats !== source,
       )
     ) {
       await captureRenderer.update(request);
+      this.assertActive();
     }
-    this.assertActive();
     // Suppress only other Splat draws, preserving their children's visibility.
     const layers = new Map();
     scene.traverse((object) => {
@@ -192,7 +196,7 @@ export class SplatCapture {
       }
       await this.renderCapture({ scene, camera: captureCamera }, () => {
         this.renderer.setRenderTarget(target);
-        this.capturePass.render(scene, captureCamera);
+        this.capturePass.render(scene, captureCamera, target);
       });
       if (target !== this.target) {
         [this.target, this.backTarget] = [this.backTarget, this.target];
@@ -253,7 +257,7 @@ export class SplatCapture {
         // Generate cube mipmaps only after all six resolved faces are ready.
         if (face === 5) target.texture.mipmapsAutoUpdate = mipmapsAutoUpdate;
         renderer.setRenderTarget(target, face, camera.activeMipmapLevel);
-        this.capturePass.render(scene, camera.children[face]);
+        this.capturePass.render(scene, camera.children[face], target);
       }
       target.texture.needsPMREMUpdate = true;
     } finally {

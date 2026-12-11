@@ -5,18 +5,27 @@ import {
 } from "../../../data/defines.js";
 import { getSplatTextureBytes } from "../../../data/splatData.js";
 /** Conservative page reservations at the storage SH degree. */
-export function radPageCosts(numSh, indexedSh = false) {
+export function radPageCosts(numSh, indexedSh) {
   const splatBytes = getSplatTextureBytes(1, numSh, indexedSh);
   const boundsBlocks = RAD_PAGE_SIZE / SPLAT_BOUNDS_BLOCK_SIZE;
   const gpu = RAD_PAGE_SIZE * (splatBytes + 4 + 0.25) + 16;
-  // Keep the removed reverse map's allowance as headroom for padded indices
-  // and overlapping selections; this is not an allocated per-record array.
+  // Allow for padded indices and overlapping selections.
   const cpuHeadroom = RAD_PAGE_SIZE * 4;
+  // XYZ for the sort worker. Reserved on every backend, like the sort
+  // indices below, so the page budget does not depend on the renderer.
+  const centerBytes = RAD_PAGE_SIZE * 12;
   return {
     gpu,
     cpu:
-      gpu + RAD_PAGE_SIZE * 28 + boundsBlocks * 72 + 2 * (48 + 4) + cpuHeadroom,
-    pending: RAD_PAGE_SIZE * (splatBytes + 26) + boundsBlocks * 80,
+      gpu +
+      RAD_PAGE_SIZE * 36 +
+      boundsBlocks * 72 +
+      2 * (48 + 4) +
+      cpuHeadroom +
+      centerBytes +
+      RAD_PAGE_SIZE * 4,
+    pending:
+      RAD_PAGE_SIZE * (splatBytes + 34) + boundsBlocks * 80 + centerBytes,
   };
 }
 /** Resident bytes of the whole eight-page pools that hold this many pages. */

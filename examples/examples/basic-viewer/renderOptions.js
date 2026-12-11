@@ -40,7 +40,7 @@ export const renderOptionGroups = [
     options: [
       {
         property: "stochastic",
-        label: "Stochastic",
+        label: "Stochastic (Performance Mode)",
         description:
           "Uses stochastic coverage. Off restores sorted alpha blending.",
         defaultValue: false,
@@ -87,15 +87,6 @@ export const renderOptionGroups = [
         label: "Fast sort",
         description:
           "Speeds up sorted rendering with a small loss of blending accuracy.",
-        defaultValue: true,
-        falseLabel: "Off",
-        trueLabel: "On",
-      },
-      {
-        property: "stochasticSort",
-        label: "Stochastic front sort",
-        description:
-          "Uses 16-bit front-to-back ordering to reduce overdraw. WebXR eyes share one head-based order. Off draws in source or compacted order.",
         defaultValue: true,
         falseLabel: "Off",
         trueLabel: "On",

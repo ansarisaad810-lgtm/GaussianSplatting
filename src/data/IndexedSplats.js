@@ -7,16 +7,33 @@ import {
   getBlindUploadBytes,
 } from "./blindData.js";
 import { decodeBlindFields, getBlindLayoutKey } from "./blindFields.js";
-import { SPLAT_BOUNDS_BLOCK_SIZE, SPLAT_TEX_WIDTH } from "./defines.js";
+import { SPLAT_TEX_WIDTH } from "./defines.js";
+import {
+  createSortData,
+  sortDataBytes,
+  unpackSortCenters,
+} from "./sortBlock.js";
 import { decodeShRgbToArray } from "./splatCodec.js";
 import {
   SH_ARRAY_COUNTS,
   SH_KEYS,
+  checkForEachSplatArgs,
   createSplatTextureArrays,
   getSplatTextureCount,
 } from "./splatData.js";
 import { disposeDataTexture, getTextureSize } from "./textureLayout.js";
-import { decodeSplat } from "./unpack.js";
+import { createSplatReader, createSplatSample, decodeSplat } from "./unpack.js";
+function findRange(ranges, key, index) {
+  let lo = 0;
+  let hi = ranges.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const range = ranges[mid];
+    if (index < range[key]) hi = mid;
+    else if (index >= range[key] + range.count) lo = mid + 1;
+    else return range;
+  }
+}
 function makeTexture(
   data,
   width,
@@ -32,7 +49,7 @@ function makeTexture(
   texture.generateMipmaps = false;
   return texture;
 }
-/** Fixed packed storage with one visible-index contract for rendering and CPU reads.
+/** Fixed packed storage with file-indexed reads over the current selection.
  * Fades affect display only: records returned to picking retain their source opacity. */
 export class IndexedSplats extends Splats {
   constructor({
@@ -52,17 +69,19 @@ export class IndexedSplats extends Splats {
       throw new Error("Indexed Splat capacity exceeds 32-bit addressing");
     super();
     this.sourceIndices = new Uint32Array(0);
+    this.indexMode = 1;
     this.indexTexture = Splats.emptyTexture;
     this.disposed = false;
+    this.fileRanges = [];
+    this.storageRanges = [];
     /** Owner's pending-upload queue; written layers wait there for the renderer. */
     this.uploadQueue = undefined;
-    this.spatialBoundsBytes = 0;
     // A view draws its own indices from another source's packed records,
     // opacity groups and spatial bounds; that source writes and owns them.
     this.storage = storage;
     this.palette = palette;
     if (storage) {
-      this.spatialChunks = storage.spatialChunks;
+      this.chunks = storage.chunks;
       this.maxSplats = storage.maxSplats;
       this.layerSize = storage.layerSize;
       this.numSh = storage.numSh;
@@ -72,13 +91,10 @@ export class IndexedSplats extends Splats {
       this.sourceArrays = storage.sourceArrays;
       this.sourceCenters = storage.sourceCenters;
       this.sourceTextures = storage.sourceTextures;
-      this.splatExtra.blind = storage.splatExtra.blind;
-      this.blindTexture = storage.blindTexture;
-      this.blindFieldGroups = storage.blindFields;
       this.needsUpdate = true;
       return;
     }
-    this.spatialChunks = new Map();
+    this.chunks = new Map();
     this.maxSplats = capacity;
     this.layerSize = layerSize;
     this.numSh = numSh;
@@ -132,7 +148,11 @@ export class IndexedSplats extends Splats {
     this.sourceArrays.push(array);
     this.sourceTextures.push(texture);
     if (this.sourceArrays.length === 1)
-      this.sourceCenters = new Float32Array(array.buffer);
+      this.sourceCenters = new Float32Array(
+        array.buffer,
+        array.byteOffset,
+        array.length,
+      );
     return texture;
   }
   assertLive() {
@@ -146,8 +166,8 @@ export class IndexedSplats extends Splats {
   }
   /** Range-based sources can materialize their visible map lazily. */
   ensureIndices() {}
-  /** Reserve index storage and mark it for upload; fill the first count entries synchronously. */
-  prepareIndices(count, maxCapacity = Number.POSITIVE_INFINITY) {
+  /** Reserve packed index words and mark the texture for upload. */
+  prepareIndexWords(count, maxCapacity = Number.POSITIVE_INFINITY) {
     this.assertLive();
     if (
       count > this.sourceIndices.length ||
@@ -168,16 +188,14 @@ export class IndexedSplats extends Splats {
         );
       }
     }
-    this.numSplats = count;
     if (this.indexTexture !== Splats.emptyTexture)
       this.indexTexture.needsUpdate = true;
     this.needsUpdate = true;
     return this.sourceIndices;
   }
   /** Copies packed records. Input buffers remain caller-owned for both formats. */
-  writeRecords(start, data, allocation, numSh = this.numSh) {
+  writeRecords(start, fileStart, data, allocation) {
     this.assertLive();
-    if (this.storage) throw new Error("Write records through a view's storage");
     const count = data.numSplats;
     if (
       !Number.isSafeInteger(start) ||
@@ -189,8 +207,6 @@ export class IndexedSplats extends Splats {
       start + allocation > this.maxSplats
     )
       throw new Error("Invalid streaming Splat write range");
-    if (!Number.isInteger(numSh) || numSh < 0 || numSh > this.numSh)
-      throw new Error("Invalid streaming Splat SH degree");
     if (!!data.extra.shDegree !== this.indexedSh)
       throw new Error("Streaming SH storage representation mismatch");
     if (getBlindLayoutKey(data.extra.blind) !== this.blindLayout)
@@ -199,12 +215,12 @@ export class IndexedSplats extends Splats {
       ...data.splatArrays,
       ...(this.indexedSh
         ? [data.extra.shLabels]
-        : SH_KEYS.slice(0, SH_ARRAY_COUNTS[numSh]).map(
+        : SH_KEYS.slice(0, SH_ARRAY_COUNTS[this.numSh]).map(
             (key) => data.extra[key],
           )),
     ];
     if (
-      arrays.length !== getSplatTextureCount(numSh, this.indexedSh) ||
+      arrays.length !== getSplatTextureCount(this.numSh, this.indexedSh) ||
       arrays.some(
         (array, index) =>
           count > 0 &&
@@ -213,34 +229,31 @@ export class IndexedSplats extends Splats {
       )
     )
       throw new Error("Incomplete packed Splat or SH records");
-    if (
-      data.spatialBounds?.length !==
-      Math.ceil(count / SPLAT_BOUNDS_BLOCK_SIZE) * 6
-    )
-      throw new Error("Incorrect spatial bounds block length");
-    for (const { data: array } of data.extra.blind ?? []) {
-      if (!(array instanceof Uint32Array) || array.length < count)
-        throw new Error("Incomplete blind records");
-    }
-    this.releaseSpatialBounds(start);
+    this.releaseChunk(start);
     // Packed data remains caller-owned, as do its spatial bounds.
     const bounds = data.spatialBounds.slice();
-    this.spatialChunks.set(start, { count, bounds });
-    this.spatialBoundsBytes += bounds.byteLength;
+    const { storageOrder, inputToStorage } = data;
+    const sortBlock = createSortData(
+      data.sortCenters,
+      this.sortCenterOwner.keepSortCenters,
+    );
+    this.chunks.set(start, {
+      start,
+      fileStart,
+      count,
+      sortBlock,
+      bounds,
+      storageOrder,
+      inputToStorage,
+    });
     const firstLayer = Math.floor(start / this.layerSize);
     const lastLayer = Math.ceil((start + allocation) / this.layerSize);
     for (let index = 0; index < this.sourceArrays.length; index++) {
       const target = this.sourceArrays[index];
       const source = arrays[index];
       const stride = target.length / this.maxSplats;
-      if (source)
-        target.set(source.subarray(0, count * stride), start * stride);
-      // A lower-SH page may reuse a slot previously occupied by higher SH.
-      target.fill(
-        0,
-        (start + (source ? count : 0)) * stride,
-        (start + allocation) * stride,
-      );
+      if (count) target.set(source.subarray(0, count * stride), start * stride);
+      target.fill(0, (start + count) * stride, (start + allocation) * stride);
       for (let layer = firstLayer; layer < lastLayer; layer++)
         this.sourceTextures[index].addLayerUpdate(layer);
       this.sourceTextures[index].needsUpdate = true;
@@ -294,32 +307,44 @@ export class IndexedSplats extends Splats {
       )
     );
   }
-  /** Upload written layers now, including storage not yet in the scene. */
+  /** Allocate empty pool textures and upload written layers before drawing. */
   uploadPending(renderer) {
-    for (const texture of [...this.sourceTextures, this.blindTexture])
-      if (texture?.layerUpdates.size) renderer.initTexture(texture);
+    for (const texture of [...this.sourceTextures, this.blindTexture]) {
+      if (texture && (!texture.source.dataReady || texture.layerUpdates.size)) {
+        renderer.initTexture(texture);
+        texture.source.dataReady = true;
+      }
+    }
   }
-  getStorageIndex(index) {
-    this.assertLive();
+  setIndexRanges(ranges) {
+    this.storageRanges = ranges;
+    this.fileRanges = ranges.slice().sort((a, b) => a.fileStart - b.fileStart);
+    this.lastRange = undefined;
+  }
+  getStorageIndex(fileIndex) {
+    if (this.disposed || !Number.isSafeInteger(fileIndex)) return;
     this.ensureIndices();
-    this.checkVisibleRange(index, 1);
+    const range = findRange(this.fileRanges, "fileStart", fileIndex);
+    if (!range) return;
+    return range.start + range.inputToStorage[fileIndex - range.fileStart];
+  }
+  getSourceIndex(index) {
     return this.sourceIndices[index];
   }
-  checkVisibleRange(start, count) {
-    if (
-      !Number.isSafeInteger(start) ||
-      start < 0 ||
-      !Number.isSafeInteger(count) ||
-      count < 0 ||
-      start + count > this.numSplats
-    )
-      throw new Error("Invalid visible Splat range");
+  getFileIndex(visibleIndex) {
+    return this.getFileIndexFromSlot(this.getSourceIndex(visibleIndex));
+  }
+  getFileIndexFromSlot(slot) {
+    let range = this.lastRange;
+    if (!range || slot < range.start || slot >= range.start + range.count)
+      this.lastRange = range = findRange(this.storageRanges, "start", slot);
+    return range.fileStart + range.storageOrder[slot - range.start];
   }
   getNumSh() {
     return this.numSh;
   }
   /** Estimated GPU storage for packed records, render indices and opacity tables. */
-  get textureByteLength() {
+  getTextureByteLength() {
     let bytes = this.sourceIndices.byteLength;
     // A view's records and opacity groups count toward its storage.
     if (!this.storage) {
@@ -330,59 +355,42 @@ export class IndexedSplats extends Splats {
     return bytes;
   }
   getByteLength() {
-    return (
-      this.textureByteLength +
+    let bytes =
+      this.getTextureByteLength() +
       this.centerOnlyBounds.byteLength +
-      this.bounds.byteLength +
-      this.spatialBoundsBytes
-    );
-  }
-  center(source, axis) {
-    const second = this.sourceArrays[1];
-    const base = source * 4;
-    return second[base + 1] >>> 16 === 0xfc00 && second[base + 2] === 0xfc00fc00
-      ? Number.NaN
-      : this.sourceCenters[base + axis];
-  }
-  copySortCenters(target, targetStart, count) {
-    this.assertLive();
-    this.ensureIndices();
-    this.checkVisibleRange(0, count);
-    if (
-      !Number.isSafeInteger(targetStart) ||
-      targetStart < 0 ||
-      targetStart + count * 3 > target.length
-    )
-      throw new Error("Invalid sort center target range");
-    const centers = this.sourceCenters;
-    const second = this.sourceArrays[1];
-    const indices = this.sourceIndices;
-    for (let index = 0; index < count; index++) {
-      const source = indices[index] * 4;
-      const offset = targetStart + index * 3;
-      const removed =
-        second[source + 1] >>> 16 === 0xfc00 &&
-        second[source + 2] === 0xfc00fc00;
-      target[offset] = removed ? Number.NaN : centers[source];
-      target[offset + 1] = removed ? Number.NaN : centers[source + 1];
-      target[offset + 2] = removed ? Number.NaN : centers[source + 2];
+      this.bounds.byteLength;
+    if (!this.storage) {
+      for (const {
+        bounds,
+        storageOrder,
+        inputToStorage,
+        sortBlock,
+      } of this.chunks.values())
+        bytes +=
+          bounds.byteLength +
+          storageOrder.byteLength +
+          inputToStorage.byteLength +
+          sortDataBytes(sortBlock);
     }
+    return bytes;
   }
-  releaseSpatialBounds(start) {
-    const chunk = this.spatialChunks.get(start);
-    if (chunk) {
-      this.spatialBoundsBytes -= chunk.bounds.byteLength;
-      this.spatialChunks.delete(start);
-    }
+  get sortCenterOwner() {
+    return this.storage?.sortCenterOwner ?? this.uploadQueue ?? this;
+  }
+  discardSortCenters() {
+    for (const chunk of this.chunks.values()) chunk.sortBlock.data = undefined;
+  }
+  rebuildSortCenters({ start, count }) {
+    return unpackSortCenters(this.sourceArrays, start, count);
+  }
+  releaseChunk(start) {
+    this.chunks.delete(start);
   }
   copySplatRecords(firstTarget, secondTarget, sourceStart, count) {
     this.assertLive();
     this.ensureIndices();
-    this.checkVisibleRange(sourceStart, count);
-    if (firstTarget.length < count * 4 || secondTarget.length < count * 4)
-      throw new Error("Splat record target is too small");
     for (let index = 0; index < count; index++) {
-      const source = this.sourceIndices[sourceStart + index] * 4;
+      const source = this.getSourceIndex(sourceStart + index) * 4;
       for (let word = 0; word < 4; word++) {
         firstTarget[index * 4 + word] = this.sourceArrays[0][source + word];
         secondTarget[index * 4 + word] = this.sourceArrays[1][source + word];
@@ -391,10 +399,8 @@ export class IndexedSplats extends Splats {
   }
   getSplat(index, includeSh = true, includeBlind = true) {
     const source = this.getStorageIndex(index);
-    const splat = decodeSplat(
-      [this.sourceArrays[0], this.sourceArrays[1]],
-      source,
-    );
+    if (source === undefined) return;
+    const splat = decodeSplat(this.sourceArrays, source);
     if (includeBlind)
       splat.blind = decodeBlindFields(this.splatExtra.blind, source);
     if (includeSh) {
@@ -418,32 +424,39 @@ export class IndexedSplats extends Splats {
   forEachCenter(callback) {
     this.assertLive();
     this.ensureIndices();
+    const centers = this.sourceCenters;
     for (let index = 0; index < this.numSplats; index++) {
-      const source = this.sourceIndices[index];
+      const slot = this.getSourceIndex(index);
+      const offset = slot * 4;
       callback(
-        index,
-        this.center(source, 0),
-        this.center(source, 1),
-        this.center(source, 2),
+        this.getFileIndexFromSlot(slot),
+        centers[offset],
+        centers[offset + 1],
+        centers[offset + 2],
       );
     }
   }
-  forEachSplat(callback) {
+  forEachSplat(callback, options = {}) {
+    const { step = 1 } = options;
+    checkForEachSplatArgs(callback, step);
+    this.forEachSplatFrom(callback, createSplatSample(options), step, 0);
+  }
+  /** Return the offset of the next sample in the following batch. */
+  forEachSplatFrom(callback, sample, step, start) {
     this.assertLive();
+    if (start >= this.numSplats) return start - this.numSplats;
     this.ensureIndices();
-    let splat;
-    const records = [this.sourceArrays[0], this.sourceArrays[1]];
-    for (let index = 0; index < this.numSplats; index++) {
-      splat = decodeSplat(records, this.sourceIndices[index], splat);
-      callback(
-        index,
-        splat.center,
-        splat.scales,
-        splat.quaternion,
-        splat.opacity,
-        splat.color,
-      );
+    const read = createSplatReader(
+      sample,
+      this.sourceCenters,
+      this.sourceArrays,
+    );
+    let index = start;
+    for (; index < this.numSplats; index += step) {
+      const slot = this.getSourceIndex(index);
+      callback(read(this.getFileIndexFromSlot(slot), slot));
     }
+    return index - this.numSplats;
   }
   takeData() {
     this.assertLive();
@@ -453,7 +466,7 @@ export class IndexedSplats extends Splats {
       const stride = source.length / this.maxSplats;
       const target = new Uint32Array(count * stride);
       for (let index = 0; index < count; index++) {
-        const offset = this.sourceIndices[index] * stride;
+        const offset = this.getSourceIndex(index) * stride;
         for (let word = 0; word < stride; word++)
           target[index * stride + word] = source[offset + word];
       }
@@ -500,18 +513,15 @@ export class IndexedSplats extends Splats {
       this.sourceTextures[6] ?? Splats.emptyTexture;
     uniforms.shBlock5Texture.value =
       this.sourceTextures[7] ?? Splats.emptyTexture;
-    uniforms.shLabelsTexture.value = this.indexedSh
-      ? this.sourceTextures[2]
-      : Splats.emptyTexture;
     uniforms.shPaletteStride.value = 0;
-    this.palette?.bind(uniforms);
+    this.palette?.bind(uniforms, this.sourceTextures[2]);
     uniforms.sourceLayerBits.value = Math.log2(this.layerSize);
     uniforms.sourceLayerMask.value = this.layerSize - 1;
     uniforms.sourceBlockBits.value = this.blockBits;
     uniforms.sourcePackedGroups.value = this.opacities.packedGroups;
     uniforms.sourceBlocks.value = this.opacities.texture;
     uniforms.sourceOpacities.value = this.opacities.opacityTexture;
-    uniforms.sourceIndexed.value = true;
+    uniforms.sourceIndexMode.value = this.indexMode;
     uniforms.sourceIndices.value = this.indexTexture;
     this.needsUpdate = false;
   }
@@ -528,12 +538,12 @@ export class IndexedSplats extends Splats {
     if (this.storage) {
       // Shared records, opacity groups and bounds stay with the storage.
       this.storage = undefined;
-      this.spatialChunks = new Map();
+      this.chunks = new Map();
     } else {
       this.uploadQueue?.delete(this);
       for (const texture of this.sourceTextures) disposeDataTexture(texture);
       this.opacities.dispose();
-      this.spatialChunks.clear();
+      this.chunks.clear();
     }
     this.uploadQueue = undefined;
     this.sourceArrays = [];
@@ -541,7 +551,7 @@ export class IndexedSplats extends Splats {
     this.sourceCenters = new Float32Array(0);
     this.sourceIndices = new Uint32Array(0);
     this.indexTexture = Splats.emptyTexture;
-    this.spatialBoundsBytes = 0;
+    this.setIndexRanges([]);
     this.disposed = true;
   }
 }
